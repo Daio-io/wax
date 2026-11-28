@@ -16,7 +16,7 @@ function HomepageHeader() {
         <img
           className={styles.logo}
           src={logoUrl}
-          alt="Wax: design system coverage analytics"
+          alt="Wax"
         />
         <p className={styles.tagline}>{siteConfig.tagline}</p>
         <div className={styles.actions}>
@@ -41,19 +41,19 @@ const features = [
     href: '/docs/guides/search/',
     title: 'Find the right component',
     description:
-      'Search registry components and tokens, then inspect exact snapshot-pinned details.',
+      'Search by name or intent. Check the import path and documented props before you use a component.',
   },
   {
     href: '/docs/guides/scan/',
     title: 'Measure adoption',
     description:
-      'Scan a repository for design-system usage and produce deterministic reports.',
+      'Find which components your apps use and where styles are still hard-coded. Compare scans in CI.',
   },
   {
     href: '/docs/skills/',
     title: 'Work with agents',
     description:
-      'Choose a safe, task-focused Wax workflow for your coding agent.',
+      'Give your coding agent registry details to write UI and source locations to plan migrations.',
   },
 ];
 
@@ -71,7 +71,7 @@ export default function Home() {
 
   return (
     <Layout
-      title="Design system coverage analytics"
+      title="Design system search and adoption"
       description={siteConfig.tagline}>
       <main>
         <HomepageHeader />

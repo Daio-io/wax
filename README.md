@@ -8,9 +8,24 @@
 [![Release](https://img.shields.io/github/v/release/Daio-io/wax?include_prereleases&label=release)](https://github.com/Daio-io/wax/releases)
 [![CI](https://github.com/Daio-io/wax/actions/workflows/build_engine.yml/badge.svg?branch=main)](https://github.com/Daio-io/wax/actions/workflows/build_engine.yml)
 
-Wax is a CLI for finding design-system components and tokens and seeing where
-your app uses them. Search a registry before writing UI, or scan React, Jetpack
-Compose, and SwiftUI code to find component usage and hard-coded styles.
+Wax is a command-line tool that helps teams reuse their design system and
+measure adoption in source code. It supports React, Jetpack Compose, and
+SwiftUI.
+
+## What you can do with Wax
+
+- **Reuse a component.** Search for a button by name or try a phrase like
+  "primary action." Open the result for its import path and any documented
+  props or examples. Coding agents can fetch the same entry as JSON from
+  the exact registry snapshot they searched.
+- **Plan a migration.** Find the files that still use local components or
+  hard-coded styles. Wax compares literal values with registered tokens to
+  suggest replacements. Compare scans in CI to see if a pull request changes
+  adoption.
+- **Share a design system.** Discover registry entries from your component
+  source and review them before publishing. App teams can pin the registry
+  version they use, whether it comes from their own design system or a public
+  one such as shadcn/ui.
 
 ## Get started
 
@@ -49,6 +64,10 @@ shadcn/ui Button and returns its ID and registry snapshot digest.
 wax search Button --design-system public:shadcn@1 --language react \
   --kind component --compact --limit 1
 ```
+
+The result ID is `ds.button`. Look up that entry with the returned digest
+to get the registered import path, `@/components/ui/button`.
+[Fetch the exact entry](website/docs/guides/search.md#try-a-public-registry).
 
 ## Usage guides
 

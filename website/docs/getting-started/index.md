@@ -5,9 +5,13 @@ sidebar_position: 1
 
 # Get started with Wax
 
-Wax searches design-system registries for components and tokens. It scans
-React, Jetpack Compose, and SwiftUI source to show where apps use those entries
-and where styles are hard-coded.
+Wax uses a design-system registry to answer two questions. Which component or
+token should I use? Where does the app use it today?
+
+Search the registry to check details such as a component's import path before
+you write UI. Scan React, Jetpack Compose, or SwiftUI source to find usages
+and hard-coded styles by file and line. Start with your team's registry or a
+public registry like shadcn/ui.
 
 ## Run your first scan
 
