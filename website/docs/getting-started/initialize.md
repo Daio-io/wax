@@ -5,66 +5,71 @@ sidebar_position: 3
 
 # Initialize a repository
 
-From the repository root, use the guided setup in an interactive terminal:
+Wax uses a registry to match design-system imports in your app. If you have
+a local registry, place it in `.wax/` before running init. For a public
+registry, install the revision first.
+
+From the app's root, run this command to select languages and a registry.
 
 ```bash
 wax init
 ```
 
-For CI or scripts, select at least one language explicitly. Repeat
-`--language` for a mixed stack:
+For scripts, pass `--non-interactive` and repeat `--language` for each stack.
+Use `react` for React, `compose` for Jetpack Compose, or `swift` for SwiftUI.
 
 ```bash
-wax init --non-interactive --language react
 wax init --non-interactive --language react --language compose
 ```
 
-Initialization writes repository-local `.wax/wax.config.json`,
-`.wax/wax.lock.json`, default registry scaffolds at
-`.wax/<language-id>.registry.json`, and the appropriate generated-output
-entries in `.gitignore`. Commit the config, lockfile, and reviewed registries.
-Generated `.wax/out/` files and downloaded global `~/.wax/` state do not belong
-in the repository. Remembered design-system copies and publisher layouts use
-`.wax/registries/` separately from this default scaffold path.
+## Use a local registry
 
-`wax init` configures the repository. It does not run registry discovery or a
-scan. Check the result, then scan:
+1. Before init, save your registry as `.wax/<language>.registry.json`.
+   For React, save this example to `.wax/react.registry.json`. It matches
+   `Button` imported from `@acme/design-system`.
 
-```bash
-wax validate
-wax scan
-```
+   ```json
+   {
+     "schema_version": 1,
+     "components": [
+       {"id": "ds.button", "symbol": "Button", "package": "@acme/design-system"}
+     ]
+   }
+   ```
 
-For every option, see [`wax init` in the CLI reference](../reference/cli.md#wax-init).
-The implementation is in
-[`commands/init.rs`](https://github.com/Daio-io/wax/blob/main/engine/crates/wax-cli/src/commands/init.rs).
+2. Run `wax init --non-interactive --language react`. Wax keeps your registry
+   file and pins it in the lockfile. Set `languages.react.roots` in
+   `.wax/wax.config.json` to your source paths, such as `["src"]`.
+3. Validate and scan.
+
+   ```bash
+   wax validate
+   wax scan
+   ```
+
+[Discover entries from design-system source](../guides/registries.md) or
+[look up registry fields](../reference/registry.md).
 
 ## Initialize from an exact public revision
 
-Check available systems with `wax registry find --format json`, then install a
-positive, exact bundle revision. For example, for a published shadcn revision:
+Use `wax registry find` to see published revisions. For an app that uses
+shadcn/ui, install revision 1 and bind it during setup.
 
 ```bash
+wax registry find shadcn
 wax registry install shadcn --version 1
 wax init --non-interactive --language react --design-system public-shadcn-r1
-wax search Button --language react --format json
-wax scan --no-auto-install
-wax validate
 ```
 
-Interactive setup offers the same remembered-system choice. The explicit flag
-requires `--non-interactive`; select every desired language with `--language`.
-A language missing from the bundle fails before app config/lock writes.
-Registry installation only remembers verified artifacts. Init separately
-installs language packs unless `--no-install` is set.
+Check `languages.react.roots` in `.wax/wax.config.json` against your app's
+source paths before running `wax validate` and `wax scan`. This registry
+matches shadcn/ui imports such as `@/components/ui/button`.
+[Check catalogue coverage and gaps](../guides/registries.md#public-coverage-and-provenance).
 
-Bundle configs use repository Git pins with full commits and relative revision
-paths, with definition/registry digests in the lockfile. Init warms the app
-cache for later scans and offline search. Commit config and lock, exclude
-`.wax/cache/` and `.wax/out/`. Clean checkouts validate without global state or
-network; first scans can fetch the exact locked commit. In CI preinstall the
-locked packs, then use `wax scan --no-auto-install`.
+## Commit the setup
 
-To adopt another installed revision of the same system, use
-`wax sync --design-system <remembered-id>`. Every bound language switches
-together. See [registry adoption](../guides/registries.md#explicit-public-revision-adoption).
+Commit `.wax/wax.config.json`, `.wax/wax.lock.json`, and any local registry
+files you use. Keep `.wax/cache/` and `.wax/out/` ignored.
+
+Wax installs language packs during init unless you pass `--no-install`.
+[See all init options](../reference/cli.md#wax-init).
