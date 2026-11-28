@@ -29,45 +29,115 @@ SwiftUI.
 
 ## Get started
 
-1. **Install Wax** on macOS or Linux. Wax is in alpha.
+### 1. Install Wax
 
-   ```bash
-   brew tap Daio-io/wax
-   brew install wax
-   wax --version
-   ```
+Wax is in alpha and runs on macOS and Linux.
 
-   Use the [installation guide](website/docs/getting-started/installation.md)
-   for curl, npm, Bun, or a source build.
+```bash
+brew tap Daio-io/wax
+brew install wax
+wax --version
+```
 
-2. **Set up a repository.** Pick a local or public registry, then run
-   `wax init` from the repository root. Check that `languages.<id>.roots` in
-   `.wax/wax.config.json` points to your app code.
-   [Set up a local or public registry](website/docs/getting-started/initialize.md).
+[Install with curl, npm, Bun, or a source build](website/docs/getting-started/installation.md).
 
-3. **Run your first scan.**
+### 2. Create a registry
 
-   ```bash
-   wax validate
-   wax scan
-   ```
+A registry is a JSON file that lists your design system's components and
+tokens. Wax uses it for search and to match usages in app source.
 
-   The terminal shows adoption counts. Wax saves the scan data to
-   `.wax/out/scan-merged.json`.
+This example uses two repositories on the same machine. The design-system
+repository has a React library called `@acme/design-system` that exports
+`Button`.
 
-## Search a registry
+From your **design-system repository**, preview discovery against your
+component source. If the React pack is missing from `wax language list`,
+run `wax language install react` first. Replace `src` with your source directory.
 
-Try a public registry without setting up an app. This command finds the
-shadcn/ui Button and returns its ID and registry snapshot digest.
+```bash
+wax registry discover --language react --root src --dry-run
+```
+
+Review the JSON, then write the registry and remember it as `acme`.
+
+```bash
+wax registry discover --language react --root src \
+  --design-system acme --name "Acme Design System"
+```
+
+Wax writes `.wax/registries/react.json` in the design-system repository.
+You can also [write a registry by hand](website/docs/getting-started/initialize.md#use-a-local-registry)
+or [use a public registry](#use-a-public-registry).
+
+### 3. Set up the app and scan for adoption
+
+From your **app repository**, bind the registry you just created.
+
+```bash
+wax init --non-interactive --language react --design-system acme
+```
+
+Init creates `.wax/wax.config.json` and `.wax/wax.lock.json`. In the config,
+set `languages.react.roots` to the app source paths, such as `["src"]`.
+
+```bash
+wax validate
+wax scan --output html=.wax/out/report.html
+```
+
+Start with **UI invocation adoption** in the terminal summary. It shows the
+share of eligible component calls in source that match the registry. One
+registered `Button` call and one `LocalButton` call give 50% adoption.
+Wax reports candidate matches, framework calls, and external calls separately
+by default. [See what counts toward adoption](docs/specs/2026-06-20-adoption-metrics-v2-design.md#match-status).
+
+Open `.wax/out/report.html` in your browser. Use
+`.wax/out/scan-merged.json` to find source locations for component usages,
+token references, and hard-coded styles.
+
+Commit the config, lockfile, and app-local registry files. Init adds the
+generated cache and output directories to `.gitignore`.
+
+### 4. Search the app's registry
+
+Look up a component before writing UI. Run this in the same app repository.
+
+```bash
+wax search Button --kind component --compact --limit 1
+```
+
+Use the result ID, `ds.button` in this example, and replace `DIGEST_FROM_SEARCH`
+with the digest from the same result. This fetches the exact entry, including
+any documented props and examples.
+
+```bash
+wax component ds.button --snapshot DIGEST_FROM_SEARCH
+```
+
+For tokens, search with `--kind token` and fetch details with `wax token`.
+
+## Use a public registry
+
+If your React app uses shadcn/ui, you can install a published registry
+revision. From the app root, run these commands in place of discovery and
+init above.
+
+```bash
+wax registry install shadcn --version 1
+wax init --non-interactive --language react --design-system public-shadcn-r1
+```
+
+Set the app's source roots, then [validate and scan](#3-set-up-the-app-and-scan-for-adoption).
+
+To try search before setting up an app, point Wax at the public revision.
 
 ```bash
 wax search Button --design-system public:shadcn@1 --language react \
   --kind component --compact --limit 1
 ```
 
-The result ID is `ds.button`. Look up that entry with the returned digest
-to get the registered import path, `@/components/ui/button`.
-[Fetch the exact entry](website/docs/guides/search.md#try-a-public-registry).
+This returns `ds.button`. The exact entry lists `@/components/ui/button` as
+its import path. [Fetch the exact public entry](website/docs/guides/search.md#try-a-public-registry).
 
 ## Usage guides
 
