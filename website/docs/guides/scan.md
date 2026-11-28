@@ -5,67 +5,57 @@ sidebar_position: 3
 
 # Scan a repository
 
-Validate committed repository-local inputs before scanning:
+Run these commands from your configured app's root.
 
 ```bash
 wax validate
 wax scan
 ```
 
-Optionally run `wax sync` between validate and scan when you want to refresh
-app registry snapshots from remembered global sources.
+Open `.wax/out/scan-merged.json` for component usage, token references, and
+hard-coded styles with source locations. The terminal shows a summary. Add
+`--strict` to fail the run when a language is partial or failed. Wax writes the
+available results before returning the error.
 
-For a one-shot configless scan in a repository without `.wax/wax.config.json`,
-select one language, repeat `--root` for each repository-relative source root,
-and provide a remembered design-system id or an explicit local, HTTP, or `git+`
-registry source:
+Optionally run `wax sync` before validation to refresh remembered registry
+sources. [Set up a repository](../getting-started/initialize.md).
 
-```bash
-wax scan --language react --root src \
-  --design-system https://design.example.com/wax/react.registry.json
+## Scan without configuration
 
-wax scan --language react --root src \
-  --design-system acme --offline
-```
-
-`--tag` refines an explicit Git selector. `--offline` forbids registry source
-I/O and requires the selected immutable snapshot to already be cached. These
-configless scans write operational cache and `.wax/out/` data only; they do not
-create `.wax/wax.config.json`, `.wax/wax.lock.json`, or `.wax/registries/`.
-Use `wax init` and committed config/lockfiles for reproducible team and CI
-scans.
-
-Wax writes the merged facts to `.wax/out/scan-merged.json`. The default scan is
-best effort: it can produce an artifact and exit successfully when a language is
-`partial` or `failed`. Use strict mode when those statuses must fail the run:
+From a React app with shadcn/ui code in `src` and without `.wax/wax.config.json`,
+run this one-shot scan. Wax writes cache data and `.wax/out/`.
 
 ```bash
-wax scan --strict
+wax scan --language react --root src --design-system public:shadcn@1
 ```
 
-Useful focused runs include:
+Wax counts this usage because the import path matches the registry.
+
+```tsx
+import { Button } from '@/components/ui/button';
+
+export function SaveAction() {
+  return <Button>Save</Button>;
+}
+```
+
+Replace `src` with your source directory. Repeat `--root` for more directories.
+You can also pass a local registry path, URL, Git source, or remembered
+design-system ID to `--design-system`. A Git source accepts `--tag`.
+Use `--offline` once Wax has cached the selected registry snapshot.
+
+Run `wax init` to save your setup for repeat scans.
+
+## Write an HTML report
+
+In a configured app, write and open `.wax/out/report.html` in your browser.
 
 ```bash
-wax scan --no-auto-install --strict
-wax scan --compact
-wax scan --root-group mobile
-wax scan --format json-summary
-wax scan --format markdown --baseline .wax/out/previous-summary.json
-wax scan --output json-summary=.wax/out/summary.json \
-  --output graph-data=.wax/out/graph.json \
-  --output html=.wax/out/report.html
+wax scan --output html=.wax/out/report.html
 ```
 
-`--output FORMAT=PATH` is repeatable and combines with configured `outputs`.
-Paths are repository-relative unless `--allow-absolute-output` is explicit.
-Stdout formats are `summary`, `quiet`, `json-summary`, and `markdown`; artifact
-formats are `json-summary`, `graph-data`, `markdown`, and `html`.
-`--compact` is an agent-oriented text projection: it emits one stdout line with
-the merged artifact path, language statuses, headline adoption and token counts,
-failure count, artifact count, and ephemeral marker. Read
-`.wax/out/scan-merged.json` for full analytics. It cannot be combined with an
-explicit `--format`; default rich output and JSON contracts remain unchanged.
+For a machine-readable summary on stdout, run `wax scan --format json-summary`.
+For a named root group, run `wax scan --root-group web` after
+[configuring the group](../reference/configuration.md#scan-root-groups).
 
-The [scan-output reference](../reference/scan-output.md) describes each contract.
-Exact CLI behavior lives in
-[`commands/scan.rs`](https://github.com/Daio-io/wax/blob/main/engine/crates/wax-cli/src/commands/scan.rs).
+[Output fields and formats](../reference/scan-output.md) · [CI and baseline comparisons](./ci.md)

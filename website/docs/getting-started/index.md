@@ -5,19 +5,34 @@ sidebar_position: 1
 
 # Get started with Wax
 
-Take a repository from setup to its first design-system scan:
+Wax uses a design-system registry to answer two questions. Which component or
+token should I use? Where does the app use it today?
 
-1. [Install Wax](./installation.md).
-2. Run `wax init` to create repository-local `.wax/` configuration. Language
-   packs and caches live under global `~/.wax/` and are not part of that
-   scaffold.
-3. Run `wax validate` to check the configuration and language-pack lockfile.
-4. Run `wax scan` to produce the first set of scan facts.
+Search the registry to check details such as a component's import path before
+you write UI. Scan React, Jetpack Compose, or SwiftUI source to find usages
+and hard-coded styles by file and line. Start with your team's registry or a
+public registry like shadcn/ui.
 
-For a one-shot scan without committed config, see
-[configless scans in the scan guide](../guides/scan.md).
+## Run your first scan
 
-The quick-start commands are defined in
-[`cli.rs`](https://github.com/Daio-io/wax/blob/main/engine/crates/wax-cli/src/cli.rs).
+1. [Install Wax](./installation.md) and run `wax --version`.
+2. Choose your registry, then run `wax init` at the repository root. Check
+   the source roots. Wax stores downloaded language packs in `~/.wax/`.
+   [Set up a local or public registry](./initialize.md).
+3. Check the configuration and scan.
 
-Next, learn how to [work with registries](../guides/registries.md), [search](../guides/search.md), [scan in CI](../guides/ci.md), use the [CLI reference](../reference/cli.md), or choose an [agent skill](../skills/index.md).
+   ```bash
+   wax validate
+   wax scan
+   ```
+
+Open `.wax/out/scan-merged.json` for source locations and token findings.
+
+## Use Wax
+
+- [Search for a component or token](../guides/search.md).
+- [Create or update a registry](../guides/registries.md).
+- [Run a one-shot scan or write an HTML report](../guides/scan.md).
+- [Compare scans in CI](../guides/ci.md).
+
+[Wax on GitHub](https://github.com/Daio-io/wax)

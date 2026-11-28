@@ -38,6 +38,23 @@ unscoped entry keep the source name as their canonical key. Resolved and candida
 usage sites link to the component through this key, which also determines its
 component fact ID and registry symbol summary ID.
 
+## Token inference
+
+Wax compares hard-coded styles with usable values on registered tokens in
+the same category.
+
+| Classification | Meaning |
+| --- | --- |
+| `exact` | The normalized values match. |
+| `near` | Compatible numeric values fall within the configured tolerance. |
+| `unmatched` | Wax could compare the values and found no match. |
+| `unassessed` | Wax lacked a usable token value or could not normalize the observation. Check the row's `evidence`. |
+
+Wax reports exact matches as confirmed migration candidates and near matches
+as possible candidates. Set `token_inference.numeric_tolerance` in
+`.wax/wax.config.json` to adjust near matches. The default is `2`.
+Use `0` to disable near matches. [Token inference specification](https://github.com/Daio-io/wax/blob/main/docs/specs/2026-07-19-token-inference-reporting-design.md).
+
 ## JSON summary
 
 `--format json-summary` writes one versioned object to stdout. The

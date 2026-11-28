@@ -1,7 +1,7 @@
 /** @type {import('@docusaurus/types').Config} */
 const config = {
   title: 'wax',
-  tagline: 'Design system coverage analytics for agents',
+  tagline: 'Search your design system and measure adoption in code.',
   url: 'https://daio-io.github.io',
   baseUrl: '/wax/',
   organizationName: 'Daio-io',

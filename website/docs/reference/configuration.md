@@ -46,6 +46,19 @@ this configuration. Writers use lock schema 3 with optional `subdir` and
 schema 2. Both files are repository-local. Installed packs and registry
 caches under `~/.wax/` are global and must not be committed.
 
+## Scan root groups
+
+Set a language's `roots` to a list of paths or a map of group names to paths.
+For example, the config above defines the `web` group for React.
+
+```bash
+wax scan --root-group web
+```
+
+Without `--root-group`, Wax scans every configured root. Reuse a group name
+across languages to scan them together. If a file belongs to several groups,
+Wax attributes it to the first group name in alphabetical order.
+
 ## React resolution hints
 
 Set these optional keys under `languages.react`:
@@ -113,6 +126,6 @@ sync materialize verified inputs under ignored `.wax/cache/registries/`;
 committed metadata alone is enough for offline `wax validate`. A clean
 checkout fetches only the exact commit when registry bytes are needed.
 
-`wax sync --design-system <remembered-id>` deliberately adopts another bundle
+`wax sync --design-system <remembered-id>` adopts another bundle
 of the same system/repository across all bound languages. Ordinary operations
 and nested `sync --upgrade` retain the current selection.

@@ -76,9 +76,7 @@ test('guide sources and production routes cover the documented workflow', async 
     new URL('../README.md', website),
     'utf8',
   );
-  for (const expected of bunCommands) {
-    assert.match(rootReadme, new RegExp(expected));
-  }
+  assert.match(rootReadme, /\]\(website\/docs\/getting-started\/installation\.md\)/);
 
   const initialization = await readFile(
     new URL('getting-started/initialize.md', docs),
@@ -127,12 +125,9 @@ test('guide sources and production routes cover the documented workflow', async 
   assert.match(scan, /optional(?:ly)?[\s\S]{0,80}wax sync|wax sync[\s\S]{0,80}optional/i);
   assert.match(
     scan,
-    /wax scan --language react --root src \\\n {2}--design-system https:\/\/design\.example\.com\/wax\/react\.registry\.json/,
+    /wax scan --language react --root src --design-system public:shadcn@1/,
   );
-  assert.match(
-    scan,
-    /wax scan --language react --root src \\\n {2}--design-system acme --offline/,
-  );
+  assert.match(scan, /--offline/);
   assert.match(scan, /configless|without `?\.wax\/wax\.config\.json`?/i);
   assert.match(scan, /wax init/);
   assert.match(

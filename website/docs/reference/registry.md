@@ -68,6 +68,7 @@ source expression. When a name is registered with a package, matching that name
 requires compatible origin evidence.
 
 ### React palette tokens
+
 `wax registry discover` for React also reads public palette declarations: a module-level `const`
 whose initializer is an object literal of `#rgb`, `#rgba`, `#rrggbb`,
 `#rrggbbaa`, or `color(display-p3 r g b)` (optionally `/ alpha`) string values,
@@ -218,88 +219,39 @@ and typed lookup-error schemas.
 
 ## Public catalogue discovery and installation
 
-The built-in catalogue is the `main` branch of
-[`wax-registries`](https://github.com/Daio-io/wax-registries), indexed by
-`catalog/index.json`. No setup is needed:
+`wax registry find` lists public, configured, and remembered systems. It
+matches IDs and names by substring. The public catalogue comes from
+[`wax-registries`](https://github.com/Daio-io/wax-registries).
 
 ```bash
-wax registry find
-wax registry find astryx --language react --format json
-wax registry find --offline --format json
-wax registry install astryx --version 1
-wax registry install astryx --version 1 --offline
+wax registry find shadcn --language react --format json
+wax registry install shadcn --version 1
+wax registry show public-shadcn-r1
 ```
 
-`find [query]` matches ids and names by case-insensitive substring. An empty
-query lists all compatible systems. Results include public, configured
-publisher/app, and remembered systems. Same-name rows retain their origin.
-In an interactive terminal, text results show each name above its origin, ID,
-revision when present, and languages. An available public revision includes a
-copyable `wax registry install <id> --version <revision>` command. The
-`--language` filter limits discovery. Each install includes the whole revision.
-Offline find adds `--offline` to the suggested commands, which require cached
-bundle objects as well as cached catalogue metadata.
+| Operation | Behavior |
+| --- | --- |
+| Online find | Refreshes the catalogue index. On a public fetch or compatibility error, returns local rows and an incomplete `public_status` with exit status 0. |
+| Offline find | Reads the cached index. With a cold cache, returns local rows and `offline_cache_miss`. |
+| Install | Requires a positive revision. Verifies the index, definition, provenance, and all language registries at one commit. Offline install requires the index and bundle objects in cache. |
+| Refresh | Verifies or refills the remembered revision. |
 
-Redirected streams, CI, and dumb terminals use tab-separated rows followed by
-public status and any diagnostic. Use `--format json` for structured output.
-JSON uses `schema_version: 1`, stable `(origin, id, revision)` ordering, and a
-separate `public_status` object (`complete`, `cached`, `commit`, `diagnostic`).
-The [find response schema](https://github.com/Daio-io/wax/blob/main/engine/crates/wax-contract/schemas/registry-catalog-find.schema.json)
-defines this envelope. Local unversioned rows have a null revision and catalogue
-commit. Cache freshness timestamps do not appear in result identity.
-
-Every online find refreshes the index. Public Git, index, or compatibility
-failure returns local results with `complete: false` and a structured
-`public_unavailable` diagnostic, exiting successfully. Invalid local config or
-global state is fatal. Warm offline find reads the selected cached index and
-reports `cached: true`; cold offline find returns local rows with
-`offline_cache_miss` and `complete: false`. Interactive text reports
-`complete`, `complete (cached)`, or `incomplete`, with the full catalogue commit
-and diagnostic when available.
-Ordinary search and scan commands perform no public discovery traffic.
-
-Installation requires an explicit positive bundle revision (`--version`),
-installs **all** declared languages, and accepts no `--language` flag. The
-selected index, definition, provenance, and registries are verified at one
-immutable catalogue commit. If the selected index cannot supply the requested
-revision, online installation refreshes it before selecting the commit.
-Offline installation requires a cached index and Git bundle objects. Installs
-write only global state/cache under `~/.wax/` (or `WAX_HOME`); they do not edit
-app config, registries, packs, or lockfiles.
-
-The remembered slug is `public-astryx-r1`. Repeating identical historical data
-retains the original commit. A different source/artifact or an occupied local
-slug fails without overwriting it. Installing revision 2 creates a separate
-`public-astryx-r2` entry; app adoption remains explicit.
-
-```bash
-wax registry list
-wax registry show public-astryx-r1
-wax registry refresh public-astryx-r1
-```
-
-List/show expose bundle commit, revision, and languages. Refresh verifies or
-refills the original revision and never selects a newer revision.
+Find results keep their origin when names overlap. The `--language` filter
+limits find results. Install remembers all languages in the revision as
+`public-<id>-r<revision>` under `WAX_HOME` or `~/.wax/`. Reinstalling identical
+data keeps the original commit. Conflicts fail without overwriting the
+remembered entry.
+[Find response schema](https://github.com/Daio-io/wax/blob/main/engine/crates/wax-contract/schemas/registry-catalog-find.schema.json).
 
 ## App setup and explicit revision selection
 
-`wax init --non-interactive --language <id> --design-system <remembered-id>`
-uses the same remembered-system setup as the interactive menu. Requested
-languages must be present before app files are written. Registry installation
-never scaffolds an app or installs packs; init installs packs independently
-unless `--no-install` is set.
+Pass a remembered ID to `wax init --non-interactive --design-system` along
+with every requested `--language`. The bundle must include those languages.
+The app config records the repository, commit, revision directory, and system.
+Lock schema 3 adds the definition and registry digests.
 
-`wax sync --design-system <remembered-id>` replaces only bindings to that
-bundle's system in the same repository, requiring coverage for every bound
-language. It verifies all selected digests and pins before writing, updates
-config/lock together, restores original config bytes on lock-write failure,
-and shows old/new revision directories and commits. It conflicts with
-`--upgrade`. Other app systems keep their bindings.
-
-Generated bundle config records Git repository, full commit `tag`, relative
-`subdir` and `system`. Lock schema 3 adds definition and registry digest pins.
-No global paths or remembered ids are required to replay the committed pins.
-Init/sync warm the app-local cache; validation reads committed metadata only.
-Ordinary sync/scan, refresh and global installation never select a newer
-public revision. See the [offline/CI recipe](../guides/registries.md#offline-and-ci)
-and [coverage/provenance policy](../guides/registries.md#public-coverage-and-provenance).
+Use `wax sync --design-system REMEMBERED_ID` to adopt a different revision
+from the same system and repository. It verifies all required digests before
+updating the config and lockfile and restores the config if the lock write
+fails. This flag conflicts with `--upgrade`.
+[Set up a public registry](../getting-started/initialize.md#initialize-from-an-exact-public-revision) · [Adopt a revision](../guides/registries.md#explicit-public-revision-adoption).

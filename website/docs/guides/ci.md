@@ -5,28 +5,33 @@ sidebar_position: 4
 
 # Run Wax in CI
 
-Commit `.wax/wax.config.json`, `.wax/wax.lock.json`, and reviewed registry files.
-Do not rely on a developer's global `~/.wax/` cache.
+Commit the config, lockfile, and local registry files from setup.
+[Set up a repository](../getting-started/initialize.md).
 
-Install the engine, install every language pack at the version pinned by the
-lockfile, and then use the CI-safe path:
+1. Install Wax and `jq` on the runner. Install each language pack at its
+   lockfile version.
 
-```bash
-wax language install <id>@<version>
-wax validate
-wax scan --no-auto-install --strict \
-  --output json-summary=.wax/out/summary.json \
-  --output markdown=.wax/out/summary.md
-```
+   ```bash
+   set -euo pipefail
+   jq -r '.languages | to_entries[] | "\(.key)@\(.value.version)"' .wax/wax.lock.json |
+     while IFS= read -r pack; do
+       wax language install "$pack"
+     done
+   ```
 
-Repeat `wax language install <id>@<version>` for each lock-pinned pack.
-`--no-auto-install` prevents network-driven pack installation during the scan.
-`--strict` returns nonzero after writing artifacts if any language is partial or
-failed. Upload `.wax/out/scan-merged.json` and requested outputs as CI artifacts.
-To compare runs, download a previous JSON summary or merged scan and pass it via
-`--baseline PATH`.
+2. Validate and scan.
 
-Language packs install globally under `~/.wax/langs/`, but validation resolves
-the committed repository lock and does not depend on pre-existing global state.
-The lockfile-driven install loop and complete workflow are in the
-[CI scan-summary recipe](https://github.com/Daio-io/wax/blob/main/docs/ci-scan-summary.md).
+   ```bash
+   wax validate
+   wax scan --no-auto-install --strict \
+     --output json-summary=.wax/out/summary.json \
+     --output markdown=.wax/out/summary.md
+   ```
+
+   `--no-auto-install` requires the locked packs to be installed already.
+   `--strict` fails the job if any language reports a partial or failed scan.
+
+3. Upload `.wax/out/` as a CI artifact. To compare runs, download the previous
+   summary and pass its path to `--baseline` on the next scan.
+
+[GitHub Actions example](https://github.com/Daio-io/wax/blob/main/docs/ci-scan-summary.md)
