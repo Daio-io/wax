@@ -46,9 +46,15 @@ Use `wax` if `command -v wax` finds it; otherwise run every command through
    - `deprecated:` on the entry itself means the same: prefer the replacement.
    - `<multi-line literal: use --format json>` stands in for a value that cannot
      be shown on one line; rerun with `--format json` if you need it.
-   - `gap:` names facts Wax could not extract. Read source only for those.
+   - `gap:` names facts Wax could not extract. Do not read source just because a
+     gap exists. Read it only when the task needs that missing fact and you
+     cannot write correct code without it. For example, a gap on
+     `React.ComponentProps<"button">` means the component also takes the normal
+     `<button>` props, which you already know.
    - `status:` appears only when extraction was not complete.
    - For tokens, use the `key` or alias in code; `value` is evidence only.
+     Find spacing, color, and typography tokens with `wax search --kind token`
+     rather than reading theme or CSS files.
    Use `--format json` only for what compact omits: source evidence,
    attachments, or raw signature text.
 5. **Implement** with the repository's conventions and verify with its tests.
