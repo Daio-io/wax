@@ -63,6 +63,8 @@ pub struct DetailCommandOptions {
     pub id: String,
     /// Optional immutable snapshot digest from a prior search result.
     pub snapshot_digest: Option<String>,
+    /// Whether to emit terse agent-oriented facts instead of the full entry.
+    pub compact: bool,
 }
 
 /// Errors returned by search and detail CLI commands.
@@ -134,7 +136,11 @@ pub fn run_detail(
 ) -> Result<(), SearchCommandError> {
     let snapshots = resolve_snapshots(&options.lookup, options.snapshot_digest.as_deref())?;
     let response = lookup_registry_entry(&snapshots, options.kind, &options.id)?;
-    write_detail_output(options.lookup.format, &response, writer)
+    if options.compact {
+        write_detail_compact(&response, writer)
+    } else {
+        write_detail_output(options.lookup.format, &response, writer)
+    }
 }
 
 /// Writes a typed lookup failure for `--format json`.
@@ -300,25 +306,209 @@ fn write_search_output(
     }
 }
 
+/// Writes `results=N`, then one `snapshot` line per run of results from the same
+/// snapshot followed by `kind<TAB>id<TAB>label` lines, so snapshot identity is
+/// printed once instead of on every result.
 fn write_search_compact(
     response: &RegistrySearchResponse,
     writer: &mut impl Write,
 ) -> Result<(), SearchCommandError> {
     writeln!(writer, "results={}", response.results.len()).map_err(write_error)?;
+    let mut current: Option<(&str, &str, &str)> = None;
     for result in &response.results {
+        let snapshot = (
+            result.snapshot.source.as_str(),
+            result.snapshot.language.as_str(),
+            result.snapshot.digest.as_str(),
+        );
+        if current != Some(snapshot) {
+            writeln!(
+                writer,
+                "snapshot\tlanguage={}\tdigest={}\tsource={}",
+                snapshot.1,
+                snapshot.2,
+                compact_field(snapshot.0),
+            )
+            .map_err(write_error)?;
+            current = Some(snapshot);
+        }
         writeln!(
             writer,
-            "{}\tid={}\tlabel={}\tlanguage={}\tdigest={}\tsource={}",
+            "{}\t{}\t{}",
             entry_kind_label(result.kind),
             compact_field(&result.id),
             compact_field(&result.label),
-            result.snapshot.language,
-            result.snapshot.digest,
-            compact_field(&result.snapshot.source),
         )
         .map_err(write_error)?;
     }
     Ok(())
+}
+
+/// Writes the facts an agent needs to use one entry: a `kind<TAB>id<TAB>label`
+/// header, then one `name: value` line per present fact. Source evidence, the
+/// raw signature text (when parameters exist), and snapshot identity are
+/// omitted; `--format json` keeps the lossless entry.
+fn write_detail_compact(
+    response: &RegistryDetailResponse,
+    writer: &mut impl Write,
+) -> Result<(), SearchCommandError> {
+    let entry = &response.entry;
+    let label = entry_str(entry, "symbol")
+        .or_else(|| entry_str(entry, "key"))
+        .unwrap_or_default();
+    writeln!(
+        writer,
+        "{}\t{}\t{}",
+        entry_kind_label(response.kind),
+        compact_field(entry_str(entry, "id").unwrap_or_default()),
+        compact_field(label),
+    )
+    .map_err(write_error)?;
+    let mut lines = Vec::new();
+    for key in ["package", "value", "category"] {
+        if let Some(value) = entry_str(entry, key) {
+            lines.push(format!("{key}: {}", one_line(value)));
+        }
+    }
+    for (key, name) in [("aliases", "aliases"), ("css_variants", "variants")] {
+        let values = entry_str_list(entry.get(key));
+        if !values.is_empty() {
+            lines.push(format!("{name}: {}", one_line(&values.join(", "))));
+        }
+    }
+    if let Some(summary) = entry
+        .get("metadata")
+        .and_then(|metadata| metadata.get("description"))
+        .and_then(serde_json::Value::as_str)
+    {
+        lines.push(format!("summary: {}", one_line(summary)));
+    }
+    if let Some(details) = entry.get("details").filter(|value| value.is_object()) {
+        compact_detail_lines(details, &mut lines);
+    }
+    for line in lines {
+        writeln!(writer, "{line}").map_err(write_error)?;
+    }
+    Ok(())
+}
+
+fn compact_detail_lines(details: &serde_json::Value, lines: &mut Vec<String>) {
+    if let Some(status) = entry_str(details, "status") {
+        lines.push(format!("status: {status}"));
+    }
+    if let Some(documentation) = entry_str(details, "documentation") {
+        lines.push(format!("doc: {}", one_line(documentation)));
+    }
+    if let Some(deprecation) = details.get("deprecation").filter(|value| value.is_object()) {
+        let mut parts =
+            vec![entry_str(deprecation, "message").map_or_else(|| "yes".to_owned(), one_line)];
+        if let Some(replaced_by) = entry_str(deprecation, "replaced_by") {
+            parts.push(format!("replaced by {}", one_line(replaced_by)));
+        }
+        if let Some(since) = entry_str(deprecation, "since") {
+            parts.push(format!("since {}", one_line(since)));
+        }
+        lines.push(format!("deprecated: {}", parts.join("; ")));
+    }
+    let signature = details.get("signature");
+    let parameters = signature
+        .and_then(|value| value.get("parameters"))
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if parameters.is_empty()
+        && let Some(type_text) = signature.and_then(|value| entry_str(value, "type_text"))
+    {
+        lines.push(format!("signature: {}", one_line(type_text)));
+    }
+    for parameter in parameters {
+        lines.push(compact_parameter(parameter));
+    }
+    for practice in details
+        .get("best_practices")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        if let Some(description) = entry_str(practice, "description") {
+            lines.push(format!("practice: {}", one_line(description)));
+        }
+    }
+    for gap in details
+        .get("field_gaps")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        lines.push(format!(
+            "gap: {}: {}",
+            entry_str(gap, "field").unwrap_or_default(),
+            one_line(entry_str(gap, "reason").unwrap_or_default()),
+        ));
+    }
+    let attachments = details
+        .get("attachments")
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, Vec::len);
+    if attachments > 0 {
+        lines.push(format!("attachments: {attachments} (use --format json)"));
+    }
+}
+
+/// `param name?: Type(a|b) = default (from package) - description`, with `?`
+/// only when the registry records the parameter as optional.
+fn compact_parameter(parameter: &serde_json::Value) -> String {
+    let name = entry_str(parameter, "name").unwrap_or_default();
+    let optional = parameter
+        .get("required")
+        .and_then(serde_json::Value::as_bool)
+        == Some(false);
+    let allowed = entry_str_list(parameter.get("allowed_values"));
+    let type_kind = entry_str(parameter, "type_kind");
+    let type_text = entry_str(parameter, "type_text").map(one_line);
+    // `type_text` is authoritative. Allowed values are appended unless the type
+    // text already spells out the union.
+    let rendered_type = match (type_text, allowed.is_empty()) {
+        (Some(text), true) => Some(text),
+        (Some(text), false) if text.contains('|') => Some(text),
+        (Some(text), false) => Some(format!("{text}({})", allowed.join("|"))),
+        (None, false) => Some(format!(
+            "{}({})",
+            type_kind.unwrap_or("values"),
+            allowed.join("|")
+        )),
+        (None, true) => type_kind.map(str::to_owned),
+    };
+    let mut line = format!("param {name}{}", if optional { "?" } else { "" });
+    if let Some(rendered_type) = rendered_type {
+        line.push_str(&format!(": {rendered_type}"));
+    }
+    if let Some(default) = entry_str(parameter, "default") {
+        line.push_str(&format!(" = {}", one_line(default)));
+    }
+    if let Some(package) = entry_str(parameter, "package") {
+        line.push_str(&format!(" (from {})", one_line(package)));
+    }
+    if let Some(description) = entry_str(parameter, "description") {
+        line.push_str(&format!(" - {}", one_line(description)));
+    }
+    line
+}
+
+fn entry_str<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(serde_json::Value::as_str)
+}
+
+fn entry_str_list(value: Option<&serde_json::Value>) -> Vec<&str> {
+    value
+        .and_then(serde_json::Value::as_array)
+        .map(|items| items.iter().filter_map(serde_json::Value::as_str).collect())
+        .unwrap_or_default()
+}
+
+/// Collapses all whitespace, including newlines and tabs, to single spaces.
+fn one_line(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn compact_field(value: &str) -> String {

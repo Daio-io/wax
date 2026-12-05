@@ -163,9 +163,11 @@ refresh. Bare selectors preserve app/remembered precedence. Add `--tag` for expl
 forbid fetching. JSON failures use the typed lookup-error envelope. See the
 [search guide](../guides/search.md).
 
-`--compact` emits a terse text shortlist retaining the snapshot-pinned handoff
-fields. It conflicts with an explicit `--format`; default text and JSON output
-remain unchanged.
+`--compact` emits a terse text shortlist for agents: `results=N`, then a
+`snapshot` line (`language`, `digest`, `source`) for each run of results from
+one snapshot, then one `kind<TAB>id<TAB>label` line per result. Pass the
+snapshot's `digest` to `wax component` or `wax token`. It conflicts with an
+explicit `--format`; default text and JSON output remain unchanged.
 
 ## `wax component`
 
@@ -175,10 +177,20 @@ by search.
 ```text
 wax component <id> [--snapshot DIGEST] [--design-system ID_OR_SOURCE]
   [--language ID] [--offline] [--format text|json]
-  [--tag TAG_OR_COMMIT] [--repo-root PATH]
+  [--tag TAG_OR_COMMIT] [--repo-root PATH] [--compact]
 ```
 
 Text is the default stdout mode; JSON emits one schema-valid detail envelope.
+
+`--compact` emits only the facts needed to use the entry: a
+`kind<TAB>id<TAB>label` line, then one `name: value` line per present fact
+(`package`, `aliases`, `summary`, `status`, `doc`, `deprecated`, `param`,
+`practice`, `gap`, and an `attachments` count). Each `param` line reads
+`name?: Type(allowed|values) = default (from package) - description`, where
+`?` marks a parameter recorded as optional. Source evidence, attachments, and
+the raw signature text (when parameters exist) are omitted; use
+`--format json` for the lossless entry. It conflicts with an explicit
+`--format`.
 
 ## `wax token`
 
@@ -188,8 +200,11 @@ Fetch one exact token id. It accepts the same common selectors and
 ```text
 wax token <id> [--snapshot DIGEST] [--design-system ID_OR_SOURCE]
   [--language ID] [--offline] [--format text|json]
-  [--tag TAG_OR_COMMIT] [--repo-root PATH]
+  [--tag TAG_OR_COMMIT] [--repo-root PATH] [--compact]
 ```
+
+`--compact` prints the token's `value`, `category`, `package`, `aliases`,
+`variants`, and `summary` when present.
 
 ## `wax scan`
 

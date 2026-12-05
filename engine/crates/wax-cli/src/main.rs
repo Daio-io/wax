@@ -213,6 +213,7 @@ fn main() {
                 kind: RegistryEntryKind::Component,
                 id: args.id,
                 snapshot_digest: args.snapshot,
+                compact: args.compact,
             },
             &mut stdout,
         )
@@ -223,6 +224,7 @@ fn main() {
                 kind: RegistryEntryKind::Token,
                 id: args.id,
                 snapshot_digest: args.snapshot,
+                compact: args.compact,
             },
             &mut stdout,
         )

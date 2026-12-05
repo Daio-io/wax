@@ -217,12 +217,172 @@ fn search_compact_is_terse_and_snapshot_actionable() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8(output.stdout).unwrap();
+    // Snapshot identity is printed once for consecutive results from one snapshot.
     let expected = format!(
-        "results=2\ncomponent\tid=ds.button\tlabel=Button Primary CTA\tlanguage=react\tdigest={digest}\tsource=file:{}\ntoken\tid=color.primary\tlabel=color.primary\tlanguage=react\tdigest={digest}\tsource=file:{}\n",
+        "results=2\nsnapshot\tlanguage=react\tdigest={digest}\tsource=file:{}\ncomponent\tds.button\tButton Primary CTA\ntoken\tcolor.primary\tcolor.primary\n",
         registry.display(),
-        registry.display()
     );
     assert_eq!(stdout, expected);
+}
+
+fn compact_detail_registry() -> &'static str {
+    r##"{
+  "schema_version": 1,
+  "language": "react",
+  "components": [{
+    "id": "ds.button",
+    "symbol": "Button",
+    "package": "@acme/ui",
+    "aliases": ["ActionButton"],
+    "metadata": { "description": "Primary\naction control", "tags": ["control"] },
+    "details": {
+      "status": "partial",
+      "documentation": "Use for\n  primary actions.",
+      "source_evidence": { "path": "src/button.tsx", "start_line": 1, "end_line": 9 },
+      "signature": {
+        "type_text": "function Button(props: ButtonProps)",
+        "parameters": [
+          { "name": "variant", "type_kind": "enum", "allowed_values": ["solid", "ghost"], "default": "\"solid\"", "required": false, "description": "Visual weight" },
+          { "name": "onPress", "type_text": "() => void", "required": true },
+          { "name": "icon", "type_text": "IconName", "package": "@acme/icons" }
+        ]
+      },
+      "deprecation": { "message": "Use ActionButton", "replaced_by": "ds.action-button" },
+      "best_practices": [{ "description": "One primary button per view." }],
+      "field_gaps": [{ "field": "signature.parameters", "reason": "spread props need type resolution" }],
+      "attachments": [{ "kind": "example", "path": "examples/button.tsx", "content": "<Button />" }]
+    }
+  }],
+  "tokens": [
+    { "id": "css.color-primary", "key": "var(--color-primary)", "category": "color", "css_variants": ["color.primary"] },
+    { "id": "color.primary", "key": "color.primary", "category": "color", "value": "#ff00aa", "metadata": { "description": "Brand primary color" } }
+  ]
+}"##
+}
+
+#[test]
+fn detail_compact_keeps_usable_facts_and_drops_evidence() {
+    let root = TestDir::new("detail-compact");
+    let wax_home = root.path.join("wax-home");
+    let repo = root.path.join("repo");
+    fs::create_dir_all(&wax_home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let registry = root.path.join("registry.json");
+    write_registry(&registry, compact_detail_registry());
+    remember_local_registry(&wax_home, "acme", &registry);
+
+    let component = run_wax(
+        &wax_home,
+        &repo,
+        &[
+            "component",
+            "ds.button",
+            "--design-system",
+            "acme",
+            "--compact",
+        ],
+    );
+    assert!(
+        component.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&component.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(component.stdout).unwrap(),
+        concat!(
+            "component\tds.button\tButton\n",
+            "package: @acme/ui\n",
+            "aliases: ActionButton\n",
+            "summary: Primary action control\n",
+            "status: partial\n",
+            "doc: Use for primary actions.\n",
+            "deprecated: Use ActionButton; replaced by ds.action-button\n",
+            "param variant?: enum(solid|ghost) = \"solid\" - Visual weight\n",
+            "param onPress: () => void\n",
+            "param icon: IconName (from @acme/icons)\n",
+            "practice: One primary button per view.\n",
+            "gap: signature.parameters: spread props need type resolution\n",
+            "attachments: 1 (use --format json)\n",
+        )
+    );
+
+    let token = run_wax(
+        &wax_home,
+        &repo,
+        &[
+            "token",
+            "color.primary",
+            "--design-system",
+            "acme",
+            "--compact",
+        ],
+    );
+    assert!(token.status.success());
+    assert_eq!(
+        String::from_utf8(token.stdout).unwrap(),
+        "token\tcolor.primary\tcolor.primary\nvalue: #ff00aa\ncategory: color\nsummary: Brand primary color\n"
+    );
+
+    let css = run_wax(
+        &wax_home,
+        &repo,
+        &[
+            "token",
+            "css.color-primary",
+            "--design-system",
+            "acme",
+            "--compact",
+        ],
+    );
+    assert!(css.status.success());
+    assert_eq!(
+        String::from_utf8(css.stdout).unwrap(),
+        "token\tcss.color-primary\tvar(--color-primary)\ncategory: color\nvariants: color.primary\n"
+    );
+}
+
+#[test]
+fn detail_compact_shows_signature_only_without_parameters() {
+    let root = TestDir::new("detail-compact-signature");
+    let wax_home = root.path.join("wax-home");
+    let repo = root.path.join("repo");
+    fs::create_dir_all(&wax_home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let registry = root.path.join("registry.json");
+    write_registry(
+        &registry,
+        &compact_detail_registry().replace(r#""parameters": ["#, r#""unused": ["#),
+    );
+    remember_local_registry(&wax_home, "acme", &registry);
+
+    let output = run_wax(
+        &wax_home,
+        &repo,
+        &[
+            "component",
+            "ds.button",
+            "--design-system",
+            "acme",
+            "--compact",
+        ],
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains("signature: function Button(props: ButtonProps)\n"),
+        "stdout: {stdout}"
+    );
+    assert!(!stdout.contains("param "), "stdout: {stdout}");
+}
+
+#[test]
+fn detail_compact_rejects_explicit_format() {
+    let root = TestDir::new("detail-compact-format-conflict");
+    let output = run_wax(
+        &root.path.join("wax-home"),
+        &root.path.join("repo"),
+        &["component", "ds.button", "--compact", "--format", "json"],
+    );
+    assert_eq!(output.status.code(), Some(2));
 }
 
 #[test]

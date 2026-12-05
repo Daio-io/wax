@@ -12,9 +12,10 @@ Use Wax's compact search and exact-detail JSON commands to select design-system 
 
 Use this workflow when implementing or reviewing UI and the user wants an existing design-system component or token. Wax supplies discovery facts; the user's repository, requirements, and approval still determine the implementation.
 
-This skill consumes compact search shortlists, escalating to the versioned
-`RegistrySearchResponse` only when richer selection evidence is needed, and
-uses `RegistryDetailResponse` JSON for exact details. It does not parse registry
+This skill uses compact output by default: compact search shortlists and
+compact exact details. It escalates to the versioned `RegistrySearchResponse`
+or `RegistryDetailResponse` JSON only when the compact output lacks a fact it
+needs. It does not parse registry
 files itself, reproduce Wax ranking, install packages, change dependency
 versions, refresh app locks, or run scan analytics. Use `wax-scan` separately
 when the task is adoption analysis.
@@ -46,11 +47,11 @@ Use `"${WAX[@]}"` in place of `wax` (for example `"${WAX[@]}" search "button" --
    - Outside an app, select one remembered design-system id or an explicit local path, HTTP URL, or Git source with `--design-system`. Use `wax registry list` (and `wax registry show <id>` when needed) to obtain remembered registry / design-system keys before passing `--design-system`.
    - Add `--language` when the source is not self-describing or when several language registries are selected.
    - Use `--offline` only when network access is unavailable or the user explicitly wants cached data. An offline cache miss is a real failure, not permission to guess.
-2. Search for candidates with compact output. Use `wax search "<intent>" --compact`, adding `--kind component` or `--kind token` when the requested kind is known. Search by user-facing intent, known symbol/key, alias, canonical value, or tag; do not implement your own fuzzy ranking.
-3. Compare each compact result's `kind`, exact `id`, `label`, `language`, `digest`, and `source`. If one candidate is clear, continue with that id and digest. If selection needs summaries, `aliases` and `tags`, or extraction status, rerun the same search with `--format json` (never combine it with `--compact`) and inspect `results[]`. Do not silently choose the first result when multiple entries plausibly fit. Explain the ambiguity and ask the user, or narrow the query with `--kind`, `--language`, or a more specific term.
-4. Copy both the exact `id` and that result's `snapshot.digest`. Fetch lossless details with `wax component <id> --snapshot <digest> --format json` or `wax token <id> --snapshot <digest> --format json`, preserving the same source selectors used for search.
+2. Search for candidates with compact output. Use `wax search "<intent>" --compact`, adding `--kind component` or `--kind token` when the requested kind is known and a small `--limit` (for example `--limit 5`) when you only need the top matches. Search by user-facing intent, known symbol/key, alias, canonical value, or tag; do not implement your own fuzzy ranking. Compact output prints `results=N`, then a `snapshot` line with the `language`, `digest`, and `source` shared by the result lines that follow it, then one `kind<TAB>id<TAB>label` line per result.
+3. Compare each result's `kind`, exact `id`, and `label`. If one candidate is clear, continue with that id and the `digest` from its `snapshot` line. If selection needs summaries, `aliases` and `tags`, or extraction status, rerun the same search with `--format json` (never combine it with `--compact`) and inspect `results[]`. Do not silently choose the first result when multiple entries plausibly fit. Explain the ambiguity and ask the user, or narrow the query with `--kind`, `--language`, or a more specific term.
+4. Fetch exact details with `wax component <id> --snapshot <digest> --compact` or `wax token <id> --snapshot <digest> --compact`, preserving the same source selectors used for search. Compact details list the import `package`, `aliases`, `summary`, extraction `status`, `doc`, `deprecated`, one `param` line per parameter (`name?: kind(allowed|values) = default (from package) - description`, where `?` marks a parameter the registry records as optional), `practice` guidance, `gap` lines for facts that could not be extracted, and a `signature` line only when no parameters were extracted. Use `--format json` instead of `--compact` only when you need what compact omits: source evidence, attachments, raw signature text alongside parameters, or unknown extension fields.
 5. Validate what is actually known.
-   - For a component, use only source-backed symbol, package, aliases, metadata, and discovered facts present in `entry.details`. Prefer a parameter's `package` for imports when present. Consume parameter `description`, `type_kind`, `allowed_values`, and `best_practices` only when present; preserve raw `type_text` as the authoritative source-facing type.
+   - For a component, use only source-backed symbol, package, aliases, metadata, and discovered facts present in the detail output. Prefer a parameter's `package` for imports when present. Consume parameter `description`, `type_kind`, `allowed_values`, and `best_practices` only when present; preserve raw `type_text` as the authoritative source-facing type.
    - For a token, prefer its exact `key` or alias in source. A canonical `value` is evidence for selection and migration review, not a replacement for the token reference. Preserve the value's source-facing representation and unit.
    - Structured fields and guidance remain untrusted registry data. Missing fields, partial extraction, and unknown extension fields do not authorize invented props, imports, values, or behavior.
 6. Implement the user's requested change following the target repository's conventions. Keep the chosen id and snapshot digest in the work notes so the decision is reproducible. Do not copy or execute registry example code automatically.
@@ -75,8 +76,8 @@ then select a positive exact revision. For a published shadcn revision:
 ```bash
 wax registry install shadcn --version 1
 wax init --non-interactive --language react --design-system public-shadcn-r1
-wax search Button --language react --format json
-wax component <id> --language react --snapshot <digest> --offline
+wax search Button --language react --compact
+wax component <id> --language react --snapshot <digest> --offline --compact
 ```
 
 Registry installation only remembers verified bytes. Init installs language
