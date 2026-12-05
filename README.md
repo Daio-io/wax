@@ -170,4 +170,8 @@ its import path. [Fetch the exact public entry](website/docs/guides/search.md#tr
 - [Scan a repository](website/docs/guides/scan.md) and generate an HTML report.
 - [Run Wax in CI](website/docs/guides/ci.md) with locked language packs.
 
+Coding agents can use the [registry search skill](skills/wax-search/SKILL.md)
+to look up components and tokens and the [docs refinement skill](skills/wax-refine-docs/SKILL.md)
+to improve component documentation at the source.
+
 [Docs website](https://daio-io.github.io/wax/) · [CLI reference](website/docs/reference/cli.md) · [Agent skills](website/docs/skills/index.md) · [Contributing](CONTRIBUTING.md)
