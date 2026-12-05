@@ -25,6 +25,11 @@
 
 ### Docs
 
+- Add the agent lookup benchmark: a manual harness in `benchmarks/agent-lookup/`
+  that compares coding-agent tokens, time, and correctness when building UI
+  with Wax search versus reading design-system code, with a methodology page at
+  `website/docs/benchmarks.md` and generated README results.
+
 - Expand the root README for registry search: product pitch, Get Started search
   workflow (configured apps, remembered ids, URL/`git+` sources, snapshot-pinned
   detail, typed failures), CLI lookup commands, and links to the search ADR and
