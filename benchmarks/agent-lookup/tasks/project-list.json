@@ -1,0 +1,28 @@
+{
+  "id": "project-list",
+  "title": "Project list with empty state",
+  "file": "src/screens/Projects.tsx",
+  "prompt": "Create `src/screens/Projects.tsx` exporting a `Projects` React component, and render it from `src/App.tsx` with two sample projects.\n\n`Projects` takes `{ projects: { id: string; name: string; status: \"active\" | \"paused\" | \"archived\"; updatedAt: string }[]; onCreate: () => void; onRename: (id: string) => void; onDelete: (id: string) => void }`.\n\nThe screen contains:\n- a table with Name, Status, and Updated columns, showing each status as a badge\n- a row actions icon button that opens a menu with \"Rename\" and \"Delete\"\n- when `projects` is empty, an empty state with a short message and a \"New project\" button instead of the table",
+  "checklist": {
+    "shadcn": [
+      { "label": "Table", "anyOf": ["Table"] },
+      { "label": "Badge", "anyOf": ["Badge"] },
+      { "label": "Menu", "anyOf": ["DropdownMenu"] },
+      { "label": "Button", "anyOf": ["Button"] },
+      { "label": "Empty state", "anyOf": ["Empty"] }
+    ],
+    "radix-themes": [
+      { "label": "Table", "anyOf": ["Table.Root"] },
+      { "label": "Badge", "anyOf": ["Badge"] },
+      { "label": "Menu", "anyOf": ["DropdownMenu.Root"] },
+      { "label": "Button", "anyOf": ["IconButton", "Button"] }
+    ],
+    "neobrutalism": [
+      { "label": "Table", "anyOf": ["Table"] },
+      { "label": "Badge", "anyOf": ["Badge"] },
+      { "label": "Menu", "anyOf": ["DropdownMenu"] },
+      { "label": "Button", "anyOf": ["Button"] },
+      { "label": "Empty state", "anyOf": ["Empty"] }
+    ]
+  }
+}
