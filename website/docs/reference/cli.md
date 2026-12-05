@@ -164,9 +164,10 @@ forbid fetching. JSON failures use the typed lookup-error envelope. See the
 [search guide](../guides/search.md).
 
 `--compact` emits a terse text shortlist for agents: `results=N`, then a
-`snapshot` line (`language`, `digest`, `source`) for each run of results from
-one snapshot, then one `kind<TAB>id<TAB>label` line per result. Pass the
-snapshot's `digest` to `wax component` or `wax token`. It conflicts with an
+`snapshot` line (`language` and `digest`, plus `source` when results come from
+more than one source) for each run of results from one snapshot, then one
+`kind<TAB>id<TAB>label` line per result. Pass the snapshot's `digest` to
+`wax component` or `wax token` with the same selectors. It conflicts with an
 explicit `--format`; default text and JSON output remain unchanged.
 
 ## `wax component`
@@ -185,12 +186,16 @@ Text is the default stdout mode; JSON emits one schema-valid detail envelope.
 `--compact` emits only the facts needed to use the entry: a
 `kind<TAB>id<TAB>label` line, then one `name: value` line per present fact
 (`package`, `aliases`, `summary`, `status`, `doc`, `deprecated`, `param`,
-`practice`, `gap`, and an `attachments` count). Each `param` line reads
+`practice`, `gap`, `sibling`, and an `attachments` count). `status` appears
+only when extraction was not complete. Each `param` line reads
 `name?: Type(allowed|values) = default (from package) - description`, where
-`?` marks a parameter recorded as optional. Source evidence, attachments, and
-the raw signature text (when parameters exist) are omitted; use
-`--format json` for the lossless entry. It conflicts with an explicit
-`--format`.
+`?` marks a parameter recorded as optional. Each `sibling` line lists a
+component declared in the same source file with the same import, with its
+parameters, for example `sibling ds.card-title CardTitle: props: ...`; a
+`[partial]` suffix marks incomplete extraction. Up to 12 siblings are listed.
+Source evidence, attachments, and the raw signature text (when parameters
+exist) are omitted; use `--format json` for the lossless entry. It conflicts
+with an explicit `--format`.
 
 ## `wax token`
 

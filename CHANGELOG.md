@@ -5,9 +5,10 @@
 ### Breaking
 
 - **Tighter compact lookup output** — `wax search --compact` prints each
-  snapshot's `language`, `digest`, and `source` once on a `snapshot` line,
-  followed by `kind<TAB>id<TAB>label` result lines, instead of repeating the
-  snapshot on every line. Update scripts that parsed `id=`/`label=` fields.
+  snapshot's `language` and `digest` once on a `snapshot` line (with `source`
+  only when results span several sources), followed by
+  `kind<TAB>id<TAB>label` result lines, instead of repeating the snapshot on
+  every line. Update scripts that parsed `id=`/`label=` or `source=` fields.
 
 - **Aspect-ratio tokens / scan schema v5** — Tailwind `--aspect-*` tokens
   use the `aspect_ratio` category. React, Compose, and Swift report literal
@@ -31,10 +32,12 @@
 ### Added
 
 - `wax component --compact` and `wax token --compact` print only the facts an
-  agent needs to use an entry (import package, parameters with allowed values
-  and defaults, guidance, and extraction gaps). The `wax-search` skill now uses
-  compact search and detail by default and escalates to JSON only for omitted
-  facts.
+  agent needs to use an entry: import package, parameters with allowed values
+  and defaults, guidance, extraction gaps, and sibling components declared in
+  the same file (such as `CardHeader` for `Card`) with their parameters.
+- The `wax-search` skill is about a third of its previous length and uses
+  compact search and detail by default. Failure handling and public-bundle
+  adoption moved to `skills/wax-search/reference.md`.
 
 ### Docs
 

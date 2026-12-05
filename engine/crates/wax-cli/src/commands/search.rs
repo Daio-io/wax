@@ -137,7 +137,8 @@ pub fn run_detail(
     let snapshots = resolve_snapshots(&options.lookup, options.snapshot_digest.as_deref())?;
     let response = lookup_registry_entry(&snapshots, options.kind, &options.id)?;
     if options.compact {
-        write_detail_compact(&response, writer)
+        let (siblings, more) = same_file_siblings(&snapshots, &response);
+        write_detail_compact(&response, &siblings, more, writer)
     } else {
         write_detail_output(options.lookup.format, &response, writer)
     }
@@ -308,12 +309,19 @@ fn write_search_output(
 
 /// Writes `results=N`, then one `snapshot` line per run of results from the same
 /// snapshot followed by `kind<TAB>id<TAB>label` lines, so snapshot identity is
-/// printed once instead of on every result.
+/// printed once instead of on every result. `source=` is added to snapshot
+/// lines only when the results come from more than one source.
 fn write_search_compact(
     response: &RegistrySearchResponse,
     writer: &mut impl Write,
 ) -> Result<(), SearchCommandError> {
     writeln!(writer, "results={}", response.results.len()).map_err(write_error)?;
+    // Detail calls reuse the search's source selectors, so the source is only
+    // needed to tell snapshots apart when results come from several sources.
+    let multiple_sources = response
+        .results
+        .iter()
+        .any(|result| result.snapshot.source != response.results[0].snapshot.source);
     let mut current: Option<(&str, &str, &str)> = None;
     for result in &response.results {
         let snapshot = (
@@ -322,14 +330,16 @@ fn write_search_compact(
             result.snapshot.digest.as_str(),
         );
         if current != Some(snapshot) {
-            writeln!(
+            write!(
                 writer,
-                "snapshot\tlanguage={}\tdigest={}\tsource={}",
-                snapshot.1,
-                snapshot.2,
-                compact_field(snapshot.0),
+                "snapshot\tlanguage={}\tdigest={}",
+                snapshot.1, snapshot.2
             )
             .map_err(write_error)?;
+            if multiple_sources {
+                write!(writer, "\tsource={}", compact_field(snapshot.0)).map_err(write_error)?;
+            }
+            writeln!(writer).map_err(write_error)?;
             current = Some(snapshot);
         }
         writeln!(
@@ -350,6 +360,8 @@ fn write_search_compact(
 /// omitted; `--format json` keeps the lossless entry.
 fn write_detail_compact(
     response: &RegistryDetailResponse,
+    siblings: &[serde_json::Value],
+    more_siblings: usize,
     writer: &mut impl Write,
 ) -> Result<(), SearchCommandError> {
     let entry = &response.entry;
@@ -386,6 +398,14 @@ fn write_detail_compact(
     if let Some(details) = entry.get("details").filter(|value| value.is_object()) {
         compact_detail_lines(details, &mut lines);
     }
+    for sibling in siblings {
+        lines.push(compact_sibling(sibling));
+    }
+    if more_siblings > 0 {
+        lines.push(format!(
+            "sibling +{more_siblings} more (search to list them)"
+        ));
+    }
     for line in lines {
         writeln!(writer, "{line}").map_err(write_error)?;
     }
@@ -393,7 +413,7 @@ fn write_detail_compact(
 }
 
 fn compact_detail_lines(details: &serde_json::Value, lines: &mut Vec<String>) {
-    if let Some(status) = entry_str(details, "status") {
+    if let Some(status) = entry_str(details, "status").filter(|status| *status != "complete") {
         lines.push(format!("status: {status}"));
     }
     if let Some(documentation) = entry_str(details, "documentation") {
@@ -453,6 +473,89 @@ fn compact_detail_lines(details: &serde_json::Value, lines: &mut Vec<String>) {
     if attachments > 0 {
         lines.push(format!("attachments: {attachments} (use --format json)"));
     }
+}
+
+/// Components declared in the same source file as a component entry, such as
+/// `CardHeader` next to `Card`. Matching on the file rather than the package
+/// keeps single-package libraries from listing every export. Returns at most
+/// `MAX_SIBLINGS` siblings and the count left out.
+fn same_file_siblings(
+    snapshots: &[wax_core::registry_cache::RegistrySnapshot],
+    response: &RegistryDetailResponse,
+) -> (Vec<serde_json::Value>, usize) {
+    const MAX_SIBLINGS: usize = 12;
+    let source_path = |value: &serde_json::Value| {
+        value
+            .get("details")
+            .and_then(|details| details.get("source_evidence"))
+            .and_then(|evidence| entry_str(evidence, "path"))
+            .map(str::to_owned)
+    };
+    if response.kind != RegistryEntryKind::Component {
+        return (Vec::new(), 0);
+    }
+    let (Some(path), Some(id)) = (
+        source_path(&response.entry),
+        entry_str(&response.entry, "id"),
+    ) else {
+        return (Vec::new(), 0);
+    };
+    let package = entry_str(&response.entry, "package");
+    let Some(snapshot) = snapshots.iter().find(|snapshot| {
+        snapshot.reference.digest == response.snapshot.digest
+            && snapshot.reference.language == response.snapshot.language
+            && snapshot.reference.source == response.snapshot.source
+    }) else {
+        return (Vec::new(), 0);
+    };
+    let mut siblings = snapshot
+        .document
+        .components
+        .iter()
+        .filter(|component| component.id != id && component.package.as_deref() == package)
+        .filter_map(|component| serde_json::to_value(component).ok())
+        .filter(|value| source_path(value).as_deref() == Some(path.as_str()))
+        .collect::<Vec<_>>();
+    siblings.sort_by(|left, right| entry_str(left, "id").cmp(&entry_str(right, "id")));
+    let more = siblings.len().saturating_sub(MAX_SIBLINGS);
+    siblings.truncate(MAX_SIBLINGS);
+    (siblings, more)
+}
+
+/// `sibling id Symbol: param; param`, with ` [status]` when extraction was not
+/// complete. Fetch the sibling for its full facts.
+fn compact_sibling(sibling: &serde_json::Value) -> String {
+    let mut line = format!(
+        "sibling {} {}",
+        compact_field(entry_str(sibling, "id").unwrap_or_default()),
+        compact_field(entry_str(sibling, "symbol").unwrap_or_default()),
+    );
+    let details = sibling.get("details");
+    let parameters = details
+        .and_then(|details| details.get("signature"))
+        .and_then(|signature| signature.get("parameters"))
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if !parameters.is_empty() {
+        let rendered = parameters
+            .iter()
+            .map(|parameter| {
+                compact_parameter(parameter)
+                    .trim_start_matches("param ")
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        line.push_str(&format!(": {rendered}"));
+    }
+    if let Some(status) = details
+        .and_then(|details| entry_str(details, "status"))
+        .filter(|status| *status != "complete")
+    {
+        line.push_str(&format!(" [{status}]"));
+    }
+    line
 }
 
 /// `param name?: Type(a|b) = default (from package) - description`, with `?`
@@ -711,4 +814,48 @@ fn write_error(source: io::Error) -> SearchCommandError {
 
 fn paths_to_lookup_error(error: &PathsError) -> RegistryLookupError {
     RegistryLookupError::new(RegistryLookupErrorCode::InvalidArgument, error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result(source: &str, digest: &str, id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "snapshot": { "source": source, "language": "react", "digest": digest },
+            "kind": "component",
+            "id": id,
+            "label": id,
+            "summary": ""
+        })
+    }
+
+    #[test]
+    fn compact_search_names_sources_only_when_results_span_several() {
+        let response: RegistrySearchResponse = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "query": "button",
+            "filters": { "limit": 20 },
+            "snapshots": [],
+            "results": [
+                result("file:a.json", "aaa", "a.button"),
+                result("file:a.json", "aaa", "a.icon-button"),
+                result("file:b.json", "bbb", "b.button")
+            ]
+        }))
+        .unwrap();
+        let mut out = Vec::new();
+        write_search_compact(&response, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            concat!(
+                "results=3\n",
+                "snapshot\tlanguage=react\tdigest=aaa\tsource=file:a.json\n",
+                "component\ta.button\ta.button\n",
+                "component\ta.icon-button\ta.icon-button\n",
+                "snapshot\tlanguage=react\tdigest=bbb\tsource=file:b.json\n",
+                "component\tb.button\tb.button\n",
+            )
+        );
+    }
 }

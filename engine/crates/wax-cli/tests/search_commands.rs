@@ -217,10 +217,10 @@ fn search_compact_is_terse_and_snapshot_actionable() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8(output.stdout).unwrap();
-    // Snapshot identity is printed once for consecutive results from one snapshot.
+    // Snapshot identity is printed once for consecutive results from one
+    // snapshot, and the source only appears when results span several sources.
     let expected = format!(
-        "results=2\nsnapshot\tlanguage=react\tdigest={digest}\tsource=file:{}\ncomponent\tds.button\tButton Primary CTA\ntoken\tcolor.primary\tcolor.primary\n",
-        registry.display(),
+        "results=2\nsnapshot\tlanguage=react\tdigest={digest}\ncomponent\tds.button\tButton Primary CTA\ntoken\tcolor.primary\tcolor.primary\n",
     );
     assert_eq!(stdout, expected);
 }
@@ -372,6 +372,69 @@ fn detail_compact_shows_signature_only_without_parameters() {
         "stdout: {stdout}"
     );
     assert!(!stdout.contains("param "), "stdout: {stdout}");
+}
+
+#[test]
+fn detail_compact_lists_same_file_siblings_and_hides_complete_status() {
+    let root = TestDir::new("detail-compact-siblings");
+    let wax_home = root.path.join("wax-home");
+    let repo = root.path.join("repo");
+    fs::create_dir_all(&wax_home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let registry = root.path.join("registry.json");
+    let evidence = |path: &str| format!(r#""source_evidence": {{ "path": "{path}" }}"#);
+    let body = format!(
+        r#"{{
+  "schema_version": 1,
+  "language": "react",
+  "components": [
+    {{ "id": "ds.card", "symbol": "Card", "package": "@/ui/card",
+       "details": {{ "status": "complete", {card},
+         "signature": {{ "parameters": [{{ "name": "size", "type_text": "\"sm\" | \"md\"", "required": false }}] }} }} }},
+    {{ "id": "ds.card-title", "symbol": "CardTitle", "package": "@/ui/card",
+       "details": {{ "status": "complete", {card},
+         "signature": {{ "parameters": [{{ "name": "props", "type_text": "ComponentProps<\"div\">", "package": "react" }}] }} }} }},
+    {{ "id": "ds.card-footer", "symbol": "CardFooter", "package": "@/ui/card",
+       "details": {{ "status": "partial", {card} }} }},
+    {{ "id": "ds.card-other-file", "symbol": "CardGrid", "package": "@/ui/card",
+       "details": {{ "status": "complete", {grid} }} }},
+    {{ "id": "ds.badge", "symbol": "Badge", "package": "@/ui/badge",
+       "details": {{ "status": "complete", {card} }} }}
+  ],
+  "tokens": []
+}}"#,
+        card = evidence("ui/card.tsx"),
+        grid = evidence("ui/card-grid.tsx"),
+    );
+    write_registry(&registry, &body);
+    remember_local_registry(&wax_home, "acme", &registry);
+
+    let output = run_wax(
+        &wax_home,
+        &repo,
+        &[
+            "component",
+            "ds.card",
+            "--design-system",
+            "acme",
+            "--compact",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        concat!(
+            "component\tds.card\tCard\n",
+            "package: @/ui/card\n",
+            "param size?: \"sm\" | \"md\"\n",
+            "sibling ds.card-footer CardFooter [partial]\n",
+            "sibling ds.card-title CardTitle: props: ComponentProps<\"div\"> (from react)\n",
+        )
+    );
 }
 
 #[test]

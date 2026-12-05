@@ -33,6 +33,13 @@ require_text "$SKILL" 'command -v wax'
 require_text "$SKILL" 'npx --yes @waxhq/wax@alpha'
 require_text "$SKILL" 'Do not execute'
 require_text "$SKILL" 'unavailable'
+require_text "$SKILL" 'reference.md'
+REFERENCE="skills/wax-search/reference.md"
+[[ -f "$REFERENCE" ]] || fail "$REFERENCE is missing"
+require_text "$REFERENCE" 'offline_cache_miss'
+require_text "$REFERENCE" 'snapshot_mismatch'
+require_text "$REFERENCE" 'wax registry install shadcn --version 1'
+require_text "$REFERENCE" 'type_text'
 require_text "$EXAMPLE" 'npx --yes @waxhq/wax@alpha'
 require_text "$EXAMPLE" 'Configured app'
 require_text "$EXAMPLE" 'Direct URL'
@@ -139,7 +146,7 @@ run_wax search "touch-first" \
   --repo-root "$repo" >"$component_compact"
 grep -Eq '^results=1$' "$component_compact" \
   || fail "compact component search did not emit its result count"
-grep -Eq $'^snapshot\tlanguage=compose\tdigest=[0-9a-f]{64}\tsource=.+$' "$component_compact" \
+grep -Eq $'^snapshot\tlanguage=compose\tdigest=[0-9a-f]{64}$' "$component_compact" \
   || fail "compact component search omitted its snapshot line"
 grep -Eq $'^component\tds\.button\tButton$' "$component_compact" \
   || fail "compact component search omitted the result line"
