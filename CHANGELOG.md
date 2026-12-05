@@ -4,6 +4,12 @@
 
 ### Breaking
 
+- **Tighter compact lookup output** — `wax search --compact` prints each
+  snapshot's `language` and `digest` once on a `snapshot` line (with `source`
+  only when results span several sources), followed by
+  `kind<TAB>id<TAB>label` result lines, instead of repeating the snapshot on
+  every line. Update scripts that parsed `id=`/`label=` or `source=` fields.
+
 - **Aspect-ratio tokens / scan schema v5** — Tailwind `--aspect-*` tokens
   use the `aspect_ratio` category. React, Compose, and Swift report literal
   aspect ratios and suggest exact replacements after four-decimal normalization.
@@ -22,6 +28,16 @@
   behavior.
 
 - **Adoption Metrics v2 / scan facts v4** — Legacy `adoption_coverage_ratio` and flat v1 count fields are replaced by grouped `counts` (`raw_invocations`, `definitions`, `adoption`, `registry`, `parent_scopes`, `invocation_origins`), `metrics.invocation_adoption_ratio`, `metrics.registry_resolution_ratio`, and merged `symbol_usage_summary[]`. Every `usage_sites[]` row now carries `callee_origin` and `resolution_evidence`, including observed package/module evidence for mismatches. Parser-backed packs emit local and unresolved UI invocations with optional parent-scope attribution.
+
+### Added
+
+- `wax component --compact` and `wax token --compact` print only the facts an
+  agent needs to use an entry: import package, parameters with allowed values
+  and defaults, guidance, extraction gaps, and sibling components declared in
+  the same file (such as `CardHeader` for `Card`) with their parameters.
+- The `wax-search` skill is about a third of its previous length and uses
+  compact search and detail by default. Failure handling and public-bundle
+  adoption moved to `skills/wax-search/reference.md`.
 
 ### Docs
 

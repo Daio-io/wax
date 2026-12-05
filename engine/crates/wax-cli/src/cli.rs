@@ -115,6 +115,9 @@ pub struct DetailArgs {
     /// Immutable snapshot digest from a prior search result.
     #[arg(long = "snapshot", value_name = "DIGEST")]
     pub snapshot: Option<String>,
+    /// Emit terse agent-oriented facts instead of the full entry.
+    #[arg(long, conflicts_with = "format")]
+    pub compact: bool,
 }
 
 /// Arguments for `wax init`.

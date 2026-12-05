@@ -33,6 +33,13 @@ require_text "$SKILL" 'command -v wax'
 require_text "$SKILL" 'npx --yes @waxhq/wax@alpha'
 require_text "$SKILL" 'Do not execute'
 require_text "$SKILL" 'unavailable'
+require_text "$SKILL" 'reference.md'
+REFERENCE="skills/wax-search/reference.md"
+[[ -f "$REFERENCE" ]] || fail "$REFERENCE is missing"
+require_text "$REFERENCE" 'offline_cache_miss'
+require_text "$REFERENCE" 'snapshot_mismatch'
+require_text "$REFERENCE" 'wax registry install shadcn --version 1'
+require_text "$REFERENCE" 'type_text'
 require_text "$EXAMPLE" 'npx --yes @waxhq/wax@alpha'
 require_text "$EXAMPLE" 'Configured app'
 require_text "$EXAMPLE" 'Direct URL'
@@ -139,8 +146,10 @@ run_wax search "touch-first" \
   --repo-root "$repo" >"$component_compact"
 grep -Eq '^results=1$' "$component_compact" \
   || fail "compact component search did not emit its result count"
-grep -Eq $'^component\tid=ds\.button\tlabel=Button\tlanguage=compose\tdigest=[0-9a-f]{64}\tsource=.+$' "$component_compact" \
-  || fail "compact component search omitted snapshot-actionable fields"
+grep -Eq $'^snapshot\tlanguage=compose\tdigest=[0-9a-f]{64}$' "$component_compact" \
+  || fail "compact component search omitted its snapshot line"
+grep -Eq $'^component\tds\.button\tButton$' "$component_compact" \
+  || fail "compact component search omitted the result line"
 
 component_search="$tmp_dir/component-search.json"
 run_wax search "touch-first" \
@@ -169,6 +178,25 @@ assert_search_envelope "$enum_search"
 jq -e '.results | length == 1 and .[0].id == "ds.button"' "$enum_search" >/dev/null \
   || fail "enum value search did not select ds.button"
 component_digest="$(jq -er '.results[0].snapshot.digest' "$component_search")"
+
+component_compact_detail="$tmp_dir/component-detail.compact"
+run_wax component ds.button \
+  --design-system acme \
+  --snapshot "$component_digest" \
+  --compact \
+  --repo-root "$repo" >"$component_compact_detail"
+for expected in \
+  $'component\tds.button\tButton' \
+  'package: com.acme.ui' \
+  'deprecated: Prefer ButtonV2; replaced by ds.button-v2; since 2.0.0' \
+  'param style?: Style(Compact|Comfortable) = Style.Compact - Visual density.' \
+  'param text: String - Visible button label'; do
+  grep -Fxq -- "$expected" "$component_compact_detail" \
+    || fail "compact component detail is missing: $expected"
+done
+if grep -Fq 'src/Button.kt' "$component_compact_detail"; then
+  fail "compact component detail should omit source evidence"
+fi
 
 token_search="$tmp_dir/token-search.json"
 run_wax search "#0B5FFF" \

@@ -63,6 +63,8 @@ pub struct DetailCommandOptions {
     pub id: String,
     /// Optional immutable snapshot digest from a prior search result.
     pub snapshot_digest: Option<String>,
+    /// Whether to emit terse agent-oriented facts instead of the full entry.
+    pub compact: bool,
 }
 
 /// Errors returned by search and detail CLI commands.
@@ -134,7 +136,12 @@ pub fn run_detail(
 ) -> Result<(), SearchCommandError> {
     let snapshots = resolve_snapshots(&options.lookup, options.snapshot_digest.as_deref())?;
     let response = lookup_registry_entry(&snapshots, options.kind, &options.id)?;
-    write_detail_output(options.lookup.format, &response, writer)
+    if options.compact {
+        let (siblings, more) = same_file_siblings(&snapshots, &response);
+        write_detail_compact(&response, &siblings, more, writer)
+    } else {
+        write_detail_output(options.lookup.format, &response, writer)
+    }
 }
 
 /// Writes a typed lookup failure for `--format json`.
@@ -300,25 +307,387 @@ fn write_search_output(
     }
 }
 
+/// Writes `results=N`, then one `snapshot` line per run of results from the same
+/// snapshot followed by `kind<TAB>id<TAB>label` lines, so snapshot identity is
+/// printed once instead of on every result. `source=` is added to snapshot
+/// lines only when the results come from more than one source.
 fn write_search_compact(
     response: &RegistrySearchResponse,
     writer: &mut impl Write,
 ) -> Result<(), SearchCommandError> {
     writeln!(writer, "results={}", response.results.len()).map_err(write_error)?;
+    // Detail calls reuse the search's source selectors, so the source is only
+    // needed to tell snapshots apart when results come from several sources.
+    let multiple_sources = response
+        .results
+        .iter()
+        .any(|result| result.snapshot.source != response.results[0].snapshot.source);
+    let mut current: Option<(&str, &str, &str)> = None;
     for result in &response.results {
+        let snapshot = (
+            result.snapshot.source.as_str(),
+            result.snapshot.language.as_str(),
+            result.snapshot.digest.as_str(),
+        );
+        if current != Some(snapshot) {
+            write!(
+                writer,
+                "snapshot\tlanguage={}\tdigest={}",
+                snapshot.1, snapshot.2
+            )
+            .map_err(write_error)?;
+            if multiple_sources {
+                write!(writer, "\tsource={}", compact_field(snapshot.0)).map_err(write_error)?;
+            }
+            writeln!(writer).map_err(write_error)?;
+            current = Some(snapshot);
+        }
         writeln!(
             writer,
-            "{}\tid={}\tlabel={}\tlanguage={}\tdigest={}\tsource={}",
+            "{}\t{}\t{}",
             entry_kind_label(result.kind),
             compact_field(&result.id),
             compact_field(&result.label),
-            result.snapshot.language,
-            result.snapshot.digest,
-            compact_field(&result.snapshot.source),
         )
         .map_err(write_error)?;
     }
     Ok(())
+}
+
+/// Writes the facts an agent needs to use one entry: a `kind<TAB>id<TAB>label`
+/// header, then one `name: value` line per present fact. Source evidence, the
+/// raw signature text (when parameters exist), and snapshot identity are
+/// omitted; `--format json` keeps the lossless entry.
+fn write_detail_compact(
+    response: &RegistryDetailResponse,
+    siblings: &[serde_json::Value],
+    more_siblings: usize,
+    writer: &mut impl Write,
+) -> Result<(), SearchCommandError> {
+    let entry = &response.entry;
+    let label = entry_str(entry, "symbol")
+        .or_else(|| entry_str(entry, "key"))
+        .unwrap_or_default();
+    writeln!(
+        writer,
+        "{}\t{}\t{}",
+        entry_kind_label(response.kind),
+        compact_field(entry_str(entry, "id").unwrap_or_default()),
+        compact_field(label),
+    )
+    .map_err(write_error)?;
+    let mut lines = Vec::new();
+    if let Some(package) = entry_str(entry, "package") {
+        lines.push(format!("package: {}", exact_fact(package)));
+    }
+    if let Some(value) = entry_str(entry, "value") {
+        lines.push(format!("value: {}", code_fact(value)));
+    }
+    if let Some(category) = entry_str(entry, "category") {
+        lines.push(format!("category: {}", exact_fact(category)));
+    }
+    for (key, name) in [("aliases", "aliases"), ("css_variants", "variants")] {
+        let values = entry_str_list(entry.get(key));
+        if !values.is_empty() {
+            let rendered = values.into_iter().map(exact_fact).collect::<Vec<_>>();
+            lines.push(format!("{name}: {}", rendered.join(", ")));
+        }
+    }
+    if let Some(summary) = entry
+        .get("metadata")
+        .and_then(|metadata| metadata.get("description"))
+        .and_then(serde_json::Value::as_str)
+    {
+        lines.push(format!("summary: {}", prose_line(summary)));
+    }
+    if let Some(details) = entry.get("details").filter(|value| value.is_object()) {
+        compact_detail_lines(details, &mut lines);
+    }
+    for sibling in siblings {
+        lines.push(compact_sibling(sibling));
+    }
+    if more_siblings > 0 {
+        lines.push(format!(
+            "sibling +{more_siblings} more (search to list them)"
+        ));
+    }
+    for line in lines {
+        writeln!(writer, "{line}").map_err(write_error)?;
+    }
+    Ok(())
+}
+
+fn compact_detail_lines(details: &serde_json::Value, lines: &mut Vec<String>) {
+    if let Some(status) = entry_str(details, "status").filter(|status| *status != "complete") {
+        lines.push(format!("status: {status}"));
+    }
+    if let Some(documentation) = entry_str(details, "documentation") {
+        lines.push(format!("doc: {}", prose_line(documentation)));
+    }
+    if let Some(deprecation) = deprecation_text(details) {
+        lines.push(format!("deprecated: {deprecation}"));
+    }
+    let signature = details.get("signature");
+    let parameters = signature
+        .and_then(|value| value.get("parameters"))
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if parameters.is_empty()
+        && let Some(type_text) = signature.and_then(|value| entry_str(value, "type_text"))
+    {
+        lines.push(format!("signature: {}", code_fact(type_text)));
+    }
+    for parameter in parameters {
+        lines.push(compact_parameter(parameter));
+    }
+    for practice in details
+        .get("best_practices")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        if let Some(description) = entry_str(practice, "description") {
+            lines.push(format!("practice: {}", prose_line(description)));
+        }
+    }
+    for gap in details
+        .get("field_gaps")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        lines.push(format!(
+            "gap: {}: {}",
+            entry_str(gap, "field").unwrap_or_default(),
+            prose_line(entry_str(gap, "reason").unwrap_or_default()),
+        ));
+    }
+    let attachments = details
+        .get("attachments")
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, Vec::len);
+    if attachments > 0 {
+        lines.push(format!("attachments: {attachments} (use --format json)"));
+    }
+}
+
+/// `message; replaced by id; since version` from a details `deprecation` object.
+fn deprecation_text(details: &serde_json::Value) -> Option<String> {
+    let deprecation = details
+        .get("deprecation")
+        .filter(|value| value.is_object())?;
+    let mut parts =
+        vec![entry_str(deprecation, "message").map_or_else(|| "yes".to_owned(), prose_line)];
+    if let Some(replaced_by) = entry_str(deprecation, "replaced_by") {
+        parts.push(format!("replaced by {}", exact_fact(replaced_by)));
+    }
+    if let Some(since) = entry_str(deprecation, "since") {
+        parts.push(format!("since {}", exact_fact(since)));
+    }
+    Some(parts.join("; "))
+}
+
+/// Components declared in the same source file as a component entry, such as
+/// `CardHeader` next to `Card`. Matching on the file rather than the package
+/// keeps single-package libraries from listing every export. Returns at most
+/// `MAX_SIBLINGS` siblings and the count left out.
+fn same_file_siblings(
+    snapshots: &[wax_core::registry_cache::RegistrySnapshot],
+    response: &RegistryDetailResponse,
+) -> (Vec<serde_json::Value>, usize) {
+    const MAX_SIBLINGS: usize = 12;
+    let source_path = |value: &serde_json::Value| {
+        value
+            .get("details")
+            .and_then(|details| details.get("source_evidence"))
+            .and_then(|evidence| entry_str(evidence, "path"))
+            .map(str::to_owned)
+    };
+    if response.kind != RegistryEntryKind::Component {
+        return (Vec::new(), 0);
+    }
+    let (Some(path), Some(id)) = (
+        source_path(&response.entry),
+        entry_str(&response.entry, "id"),
+    ) else {
+        return (Vec::new(), 0);
+    };
+    let package = entry_str(&response.entry, "package");
+    let Some(snapshot) = snapshots.iter().find(|snapshot| {
+        snapshot.reference.digest == response.snapshot.digest
+            && snapshot.reference.language == response.snapshot.language
+            && snapshot.reference.source == response.snapshot.source
+    }) else {
+        return (Vec::new(), 0);
+    };
+    let mut siblings = snapshot
+        .document
+        .components
+        .iter()
+        .filter(|component| component.id != id && component.package.as_deref() == package)
+        .filter_map(|component| serde_json::to_value(component).ok())
+        .filter(|value| source_path(value).as_deref() == Some(path.as_str()))
+        .collect::<Vec<_>>();
+    siblings.sort_by(|left, right| entry_str(left, "id").cmp(&entry_str(right, "id")));
+    let more = siblings.len().saturating_sub(MAX_SIBLINGS);
+    siblings.truncate(MAX_SIBLINGS);
+    (siblings, more)
+}
+
+/// `sibling id Symbol: param; param`, with ` [deprecated: ...]` when the
+/// registry records a deprecation and ` [status]` when extraction was not
+/// complete. Fetch the sibling for its full facts.
+fn compact_sibling(sibling: &serde_json::Value) -> String {
+    let mut line = format!(
+        "sibling {} {}",
+        compact_field(entry_str(sibling, "id").unwrap_or_default()),
+        compact_field(entry_str(sibling, "symbol").unwrap_or_default()),
+    );
+    let details = sibling.get("details");
+    let parameters = details
+        .and_then(|details| details.get("signature"))
+        .and_then(|signature| signature.get("parameters"))
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if !parameters.is_empty() {
+        let rendered = parameters
+            .iter()
+            .map(|parameter| {
+                compact_parameter(parameter)
+                    .trim_start_matches("param ")
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        line.push_str(&format!(": {rendered}"));
+    }
+    if let Some(deprecation) = details.and_then(deprecation_text) {
+        line.push_str(&format!(" [deprecated: {deprecation}]"));
+    }
+    if let Some(status) = details
+        .and_then(|details| entry_str(details, "status"))
+        .filter(|status| *status != "complete")
+    {
+        line.push_str(&format!(" [{status}]"));
+    }
+    line
+}
+
+/// `param name?: Type(a|b) = default (from package) - description`, with `?`
+/// only when the registry records the parameter as optional.
+fn compact_parameter(parameter: &serde_json::Value) -> String {
+    let name = entry_str(parameter, "name").unwrap_or_default();
+    let optional = parameter
+        .get("required")
+        .and_then(serde_json::Value::as_bool)
+        == Some(false);
+    let allowed = entry_str_list(parameter.get("allowed_values"))
+        .into_iter()
+        .map(exact_fact)
+        .collect::<Vec<_>>();
+    let type_kind = entry_str(parameter, "type_kind");
+    let type_text = entry_str(parameter, "type_text").map(code_fact);
+    // `type_text` is authoritative. Allowed values are appended unless the type
+    // text already spells out the union.
+    let rendered_type = match (type_text, allowed.is_empty()) {
+        (Some(text), true) => Some(text),
+        (Some(text), false) if text.contains('|') => Some(text),
+        (Some(text), false) => Some(format!("{text}({})", allowed.join("|"))),
+        (None, false) => Some(format!(
+            "{}({})",
+            type_kind.unwrap_or("values"),
+            allowed.join("|")
+        )),
+        (None, true) => type_kind.map(str::to_owned),
+    };
+    let mut line = format!("param {name}{}", if optional { "?" } else { "" });
+    if let Some(rendered_type) = rendered_type {
+        line.push_str(&format!(": {rendered_type}"));
+    }
+    if let Some(default) = entry_str(parameter, "default") {
+        line.push_str(&format!(" = {}", code_fact(default)));
+    }
+    if let Some(package) = entry_str(parameter, "package") {
+        line.push_str(&format!(" (from {})", exact_fact(package)));
+    }
+    if let Some(description) = entry_str(parameter, "description") {
+        line.push_str(&format!(" - {}", prose_line(description)));
+    }
+    line
+}
+
+fn entry_str<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(serde_json::Value::as_str)
+}
+
+fn entry_str_list(value: Option<&serde_json::Value>) -> Vec<&str> {
+    value
+        .and_then(serde_json::Value::as_array)
+        .map(|items| items.iter().filter_map(serde_json::Value::as_str).collect())
+        .unwrap_or_default()
+}
+
+/// Shown instead of a source-facing fact that cannot be printed on one line
+/// without changing it.
+const MULTILINE_FACT: &str = "<multi-line literal: use --format json>";
+
+/// Collapses whitespace in prose (documentation, summaries, guidance, reasons),
+/// where line breaks and runs of spaces are formatting only.
+fn prose_line(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Renders source code facts (types, default expressions, token values).
+/// ASCII whitespace outside quoted literals is formatting and collapses to one
+/// space. Literal contents are kept exactly, including non-breaking spaces and
+/// repeated spaces; a literal that contains a line break or tab cannot be shown
+/// on one line, so the whole fact is replaced with [`MULTILINE_FACT`].
+fn code_fact(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut quote: Option<char> = None;
+    let mut pending_space = false;
+    let mut chars = value.chars();
+    while let Some(character) = chars.next() {
+        if let Some(open) = quote {
+            if matches!(character, '\n' | '\r' | '\t') {
+                return MULTILINE_FACT.to_owned();
+            }
+            out.push(character);
+            if character == '\\' {
+                match chars.next() {
+                    Some('\n' | '\r' | '\t') => return MULTILINE_FACT.to_owned(),
+                    Some(escaped) => out.push(escaped),
+                    None => {}
+                }
+            } else if character == open {
+                quote = None;
+            }
+        } else if matches!(character, ' ' | '\n' | '\r' | '\t') {
+            pending_space = !out.is_empty();
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(character);
+            if matches!(character, '"' | '\'' | '`') {
+                quote = Some(character);
+            }
+        }
+    }
+    out
+}
+
+/// Renders identifiers and values that are not code (packages, allowed values,
+/// aliases) exactly, or [`MULTILINE_FACT`] when they contain a line break or tab.
+fn exact_fact(value: &str) -> String {
+    if value.contains(['\n', '\r', '\t']) {
+        MULTILINE_FACT.to_owned()
+    } else {
+        value.to_owned()
+    }
 }
 
 fn compact_field(value: &str) -> String {
@@ -521,4 +890,68 @@ fn write_error(source: io::Error) -> SearchCommandError {
 
 fn paths_to_lookup_error(error: &PathsError) -> RegistryLookupError {
     RegistryLookupError::new(RegistryLookupErrorCode::InvalidArgument, error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result(source: &str, digest: &str, id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "snapshot": { "source": source, "language": "react", "digest": digest },
+            "kind": "component",
+            "id": id,
+            "label": id,
+            "summary": ""
+        })
+    }
+
+    #[test]
+    fn code_fact_keeps_literal_contents_and_collapses_formatting() {
+        assert_eq!(code_fact("\"A  B\""), "\"A  B\"");
+        assert_eq!(code_fact("\"a\u{a0}b\" | 'c  d'"), "\"a\u{a0}b\" | 'c  d'");
+        assert_eq!(
+            code_fact("Array<{\n  message?: string\n}>"),
+            "Array<{ message?: string }>"
+        );
+        assert_eq!(code_fact("  \"x\\\"  y\"  "), "\"x\\\"  y\"");
+        assert_eq!(code_fact("`line\nbreak`"), MULTILINE_FACT);
+        assert_eq!(code_fact("\"tab\there\""), MULTILINE_FACT);
+        assert_eq!(code_fact("oklch(0.205   0 0)"), "oklch(0.205 0 0)");
+    }
+
+    #[test]
+    fn exact_fact_keeps_values_unchanged() {
+        assert_eq!(exact_fact("icon  sm"), "icon  sm");
+        assert_eq!(exact_fact("two\nlines"), MULTILINE_FACT);
+    }
+
+    #[test]
+    fn compact_search_names_sources_only_when_results_span_several() {
+        let response: RegistrySearchResponse = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "query": "button",
+            "filters": { "limit": 20 },
+            "snapshots": [],
+            "results": [
+                result("file:a.json", "aaa", "a.button"),
+                result("file:a.json", "aaa", "a.icon-button"),
+                result("file:b.json", "bbb", "b.button")
+            ]
+        }))
+        .unwrap();
+        let mut out = Vec::new();
+        write_search_compact(&response, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            concat!(
+                "results=3\n",
+                "snapshot\tlanguage=react\tdigest=aaa\tsource=file:a.json\n",
+                "component\ta.button\ta.button\n",
+                "component\ta.icon-button\ta.icon-button\n",
+                "snapshot\tlanguage=react\tdigest=bbb\tsource=file:b.json\n",
+                "component\tb.button\tb.button\n",
+            )
+        );
+    }
 }
