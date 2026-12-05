@@ -53,7 +53,13 @@ export async function fixtureHash(id) {
     ...(await listFiles(path.join(BENCH_DIR, 'fixtures', id, 'overlay'))),
   ];
   for (const file of sources) {
-    parts.push(path.relative(BENCH_DIR, file), await readFile(file, 'utf8'));
+    let text = await readFile(file, 'utf8');
+    if (file.endsWith('fixture.json')) {
+      // Fields that only steer grading and classification do not change the built app.
+      const { dsSourcePaths: _ignored, ...build } = JSON.parse(text);
+      text = JSON.stringify(build);
+    }
+    parts.push(path.relative(BENCH_DIR, file), text);
   }
   return sha256(parts.join('\0'));
 }

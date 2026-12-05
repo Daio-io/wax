@@ -56,7 +56,7 @@ Agent:
   --concurrency <n>        Sessions at once (default: config)
 
 Wax:
-  --wax-bin <path>         Use this wax build instead of the pinned release
+  --wax-bin <path>         Use this wax build in the Wax arm (grading always uses the pinned release)
 
 Output:
   --out <dir>              Results directory (default: results/<model>/<date>)
@@ -160,7 +160,7 @@ async function runJob(job, ctx) {
       },
     });
     const touched = await touchedFiles(workspace.app);
-    const grade = await gradeRun({ app: workspace.app, task, fixture, waxBin: ctx.wax.bin, touched, session });
+    const grade = await gradeRun({ app: workspace.app, task, fixture, waxBin: ctx.graderWax.bin, touched, session });
     const calls = classifyToolCalls(session.toolCalls, fixture);
     const tokens = { ...session.tokens, total: session.tokens.input + session.tokens.cacheWrite + session.tokens.output };
     return {
@@ -272,6 +272,8 @@ async function main() {
   await checkFixtures(systems);
   const wax = await resolveWax(config.wax.version, { waxBin: args.waxBin, log: console.log });
   if (!wax.pinned) console.log(`  warning: wax ${wax.version} is not the pinned ${config.wax.version}; results will say so.`);
+  // Grading never depends on the arm's tooling: it always uses the pinned release.
+  const graderWax = args.waxBin ? await resolveWax(config.wax.version, { log: console.log }) : wax;
 
   if (!args.yes && !(await confirm(`Start ${jobs.length} agent sessions? [y/N] `))) {
     console.log(process.stdin.isTTY ? 'Cancelled.' : 'Not a TTY: pass --yes to start.');
@@ -291,6 +293,7 @@ async function main() {
       pinnedVersion: config.wax.version,
       pinned: wax.pinned,
       source: wax.source,
+      graderVersion: graderWax.version,
       languagePackVersion: readPreparedInfo(systems[0])?.wax?.languagePackVersion ?? null,
     },
     systems,
@@ -319,6 +322,7 @@ async function main() {
     model,
     caps,
     wax,
+    graderWax,
     keepWorkspaces: Boolean(args.keepWorkspaces),
     transcriptDir: path.join(CACHE_DIR, 'transcripts', transcriptKey(outDir)),
   };
