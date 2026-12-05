@@ -41,7 +41,11 @@ Use `wax` if `command -v wax` finds it; otherwise run every command through
      prop; `?` means optional.
    - `sibling id Symbol: props` lists parts declared in the same file, such as
      `CardHeader` for `Card`. Use them without fetching each one; fetch a sibling
-     only if it is marked `[partial]` and you need its props.
+     only if it is marked `[partial]` and you need its props. Do not use a
+     sibling marked `[deprecated: ...]`; use its replacement or ask.
+   - `deprecated:` on the entry itself means the same: prefer the replacement.
+   - `<multi-line literal: use --format json>` stands in for a value that cannot
+     be shown on one line; rerun with `--format json` if you need it.
    - `gap:` names facts Wax could not extract. Read source only for those.
    - `status:` appears only when extraction was not complete.
    - For tokens, use the `key` or alias in code; `value` is evidence only.

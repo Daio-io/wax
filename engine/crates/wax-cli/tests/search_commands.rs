@@ -393,6 +393,7 @@ fn detail_compact_lists_same_file_siblings_and_hides_complete_status() {
          "signature": {{ "parameters": [{{ "name": "size", "type_text": "\"sm\" | \"md\"", "required": false }}] }} }} }},
     {{ "id": "ds.card-title", "symbol": "CardTitle", "package": "@/ui/card",
        "details": {{ "status": "complete", {card},
+         "deprecation": {{ "message": "Use CardHeading", "replaced_by": "ds.card-heading" }},
          "signature": {{ "parameters": [{{ "name": "props", "type_text": "ComponentProps<\"div\">", "package": "react" }}] }} }} }},
     {{ "id": "ds.card-footer", "symbol": "CardFooter", "package": "@/ui/card",
        "details": {{ "status": "partial", {card} }} }},
@@ -432,7 +433,7 @@ fn detail_compact_lists_same_file_siblings_and_hides_complete_status() {
             "package: @/ui/card\n",
             "param size?: \"sm\" | \"md\"\n",
             "sibling ds.card-footer CardFooter [partial]\n",
-            "sibling ds.card-title CardTitle: props: ComponentProps<\"div\"> (from react)\n",
+            "sibling ds.card-title CardTitle: props: ComponentProps<\"div\"> (from react) [deprecated: Use CardHeading; replaced by ds.card-heading]\n",
         )
     );
 }

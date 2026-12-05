@@ -192,7 +192,11 @@ only when extraction was not complete. Each `param` line reads
 `?` marks a parameter recorded as optional. Each `sibling` line lists a
 component declared in the same source file with the same import, with its
 parameters, for example `sibling ds.card-title CardTitle: props: ...`; a
-`[partial]` suffix marks incomplete extraction. Up to 12 siblings are listed.
+`[deprecated: ...]` suffix carries the sibling's deprecation and replacement,
+and `[partial]` marks incomplete extraction. Up to 12 siblings are listed.
+Types, defaults, and token values keep quoted literal contents exactly; only
+whitespace outside literals is collapsed. A value whose literal contains a
+line break or tab prints as `<multi-line literal: use --format json>`.
 Source evidence, attachments, and the raw signature text (when parameters
 exist) are omitted; use `--format json` for the lossless entry. It conflicts
 with an explicit `--format`.
