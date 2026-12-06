@@ -35,6 +35,9 @@
   agent needs to use an entry: import package, parameters with allowed values
   and defaults, guidance, extraction gaps, and sibling components declared in
   the same file (such as `CardHeader` for `Card`) with their parameters.
+- The `wax-search` skill tells agents to read source only when a missing fact
+  blocks the task, not for every reported `gap`, and to find tokens with
+  `wax search --kind token` instead of reading theme files.
 - The `wax-search` skill is about a third of its previous length and uses
   compact search and detail by default. Failure handling and public-bundle
   adoption moved to `skills/wax-search/reference.md`.
