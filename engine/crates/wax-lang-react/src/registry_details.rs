@@ -306,9 +306,9 @@ fn component_declarations(
                         if let Some(mut implementation) =
                             component_impl_from_expr(init, span, &locals, &wrapper_callees)
                         {
-                            implementation.props_type = implementation.props_type.or_else(|| {
-                                wrapper_callees.component_annotation_props(&declarator.name)
-                            });
+                            implementation.props_type = wrapper_callees
+                                .component_annotation_props(&declarator.name)
+                                .or(implementation.props_type);
                             let fallback = is_direct(&name).then(|| name.clone());
                             record(name, fallback, span, implementation);
                         }
@@ -516,7 +516,7 @@ fn react_wrapper_component<'a>(
                 .map(|implementation| (None, implementation))
         }),
     }?;
-    implementation.props_type = props_type.or(implementation.props_type);
+    implementation.props_type = implementation.props_type.or(props_type);
     Some((name, implementation))
 }
 

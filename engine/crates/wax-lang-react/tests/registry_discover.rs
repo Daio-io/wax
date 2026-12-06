@@ -1704,6 +1704,26 @@ export const Button = memo(Base);
 }
 
 #[test]
+fn discover_registry_details_prefers_exported_fc_props_over_wrapped_component_props()
+-> io::Result<()> {
+    let details = discover_documented_button(
+        r#"import { memo, type FC } from "react";
+const Base: FC<{ label?: string }> = (props) => <button>{props.label}</button>;
+export const Button: FC<{ label: string }> = memo(Base);
+"#,
+    )?;
+
+    assert_eq!(
+        serde_json::to_value(details.signature.unwrap().parameters).unwrap(),
+        serde_json::json!([{
+            "name": "label", "type_text": "string", "type_kind": "string", "required": true
+        }])
+    );
+    assert!(details.field_gaps.is_empty(), "{:?}", details.field_gaps);
+    Ok(())
+}
+
+#[test]
 fn discover_registry_details_keeps_inherited_gap_for_nested_forward_ref_props() -> io::Result<()> {
     let details = discover_documented_button(
         r#"import { forwardRef as withRef, memo } from "react";
