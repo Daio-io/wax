@@ -8,7 +8,7 @@ use std::rc::Rc;
 use swc_common::{GLOBALS, Globals, Mark};
 use swc_ecma_ast::{
     Callee, Decl, DefaultDecl, Expr, Function, Id, ImportSpecifier, MemberProp, Module, ModuleDecl,
-    ModuleItem, Pat, Stmt, VarDeclKind, VarDeclarator,
+    ModuleItem, Pat, Stmt, TsEntityName, TsType, VarDeclKind, VarDeclarator,
 };
 use swc_ecma_transforms_base::resolver;
 use swc_ecma_visit::VisitMutWith;
@@ -332,7 +332,14 @@ fn is_supported_react_source(path: &Path) -> bool {
 #[derive(Debug, Default)]
 pub(crate) struct ReactWrapperCallees<'a> {
     locals: LocalValues<'a>,
-    imports: HashMap<Id, (ImportPackage, ImportName)>,
+    imports: HashMap<Id, ReactDiscoveryImport>,
+}
+
+#[derive(Debug)]
+struct ReactDiscoveryImport {
+    package: ImportPackage,
+    name: ImportName,
+    type_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -364,9 +371,6 @@ pub(crate) fn react_wrapper_callees(items: &[ModuleItem]) -> ReactWrapperCallees
         let ModuleItem::ModuleDecl(ModuleDecl::Import(import)) = item else {
             continue;
         };
-        if import.type_only {
-            continue;
-        }
         let source = import.src.value.to_string_lossy();
         let package = match source.as_ref() {
             "react" => ImportPackage::React,
@@ -379,8 +383,8 @@ pub(crate) fn react_wrapper_callees(items: &[ModuleItem]) -> ReactWrapperCallees
             },
         };
         for specifier in &import.specifiers {
-            let (local, name) = match specifier {
-                ImportSpecifier::Named(named) if !named.is_type_only => (
+            let (local, name, type_only) = match specifier {
+                ImportSpecifier::Named(named) => (
                     &named.local,
                     ImportName::Named(
                         named
@@ -388,12 +392,25 @@ pub(crate) fn react_wrapper_callees(items: &[ModuleItem]) -> ReactWrapperCallees
                             .as_ref()
                             .map_or_else(|| named.local.sym.to_string(), module_export_name),
                     ),
+                    import.type_only || named.is_type_only,
                 ),
-                ImportSpecifier::Named(_) => continue,
-                ImportSpecifier::Default(default) => (&default.local, ImportName::Default),
-                ImportSpecifier::Namespace(namespace) => (&namespace.local, ImportName::Namespace),
+                ImportSpecifier::Default(default) => {
+                    (&default.local, ImportName::Default, import.type_only)
+                }
+                ImportSpecifier::Namespace(namespace) => {
+                    (&namespace.local, ImportName::Namespace, import.type_only)
+                }
             };
-            callees.imports.insert(local.to_id(), (package, name));
+            if !type_only || package == ImportPackage::React {
+                callees.imports.insert(
+                    local.to_id(),
+                    ReactDiscoveryImport {
+                        package,
+                        name,
+                        type_only,
+                    },
+                );
+            }
         }
     }
 
@@ -401,6 +418,40 @@ pub(crate) fn react_wrapper_callees(items: &[ModuleItem]) -> ReactWrapperCallees
 }
 
 impl<'a> ReactWrapperCallees<'a> {
+    pub(crate) fn component_annotation_props<'pat>(
+        &self,
+        pattern: &'pat Pat,
+    ) -> Option<&'pat TsType> {
+        let Pat::Ident(binding) = pattern else {
+            return None;
+        };
+        let TsType::TsTypeRef(reference) = binding.type_ann.as_deref()?.type_ann.as_ref() else {
+            return None;
+        };
+        let name = match &reference.type_name {
+            TsEntityName::Ident(ident) => {
+                let import = self.imports.get(&ident.to_id())?;
+                let ImportName::Named(name) = &import.name else {
+                    return None;
+                };
+                (import.package == ImportPackage::React).then_some(name.as_str())?
+            }
+            TsEntityName::TsQualifiedName(qualified) => {
+                let TsEntityName::Ident(root) = &qualified.left else {
+                    return None;
+                };
+                let import = self.imports.get(&root.to_id())?;
+                (import.package == ImportPackage::React
+                    && matches!(import.name, ImportName::Default | ImportName::Namespace))
+                .then_some(qualified.right.sym.as_ref())?
+            }
+        };
+        let [props] = reference.type_params.as_deref()?.params.as_slice() else {
+            return None;
+        };
+        matches!(name, "FC" | "FunctionComponent").then_some(props.as_ref())
+    }
+
     pub(crate) fn returns_component_element(&self, function: &Function) -> bool {
         function.body.as_ref().is_some_and(|block| {
             block_returns_element(block, &|call, _| self.is_render_hook(&call.callee))
@@ -480,7 +531,15 @@ impl<'a> ReactWrapperCallees<'a> {
         }
     }
 
-    pub(crate) fn wrapper_target<'expr>(&self, mut expr: &'expr Expr) -> Option<&'expr Expr> {
+    pub(crate) fn wrapper_target<'expr>(&self, expr: &'expr Expr) -> Option<&'expr Expr> {
+        self.wrapper_target_with_props(expr)
+            .map(|(target, _)| target)
+    }
+
+    pub(crate) fn wrapper_target_with_props<'expr>(
+        &self,
+        mut expr: &'expr Expr,
+    ) -> Option<(&'expr Expr, Option<&'expr TsType>)> {
         loop {
             let Expr::Call(call) = expr.unwrap_parens() else {
                 return None;
@@ -498,8 +557,17 @@ impl<'a> ReactWrapperCallees<'a> {
             expr = arg.expr.unwrap_parens();
             match expr {
                 Expr::Call(_) if memo => continue,
-                Expr::Ident(_) if memo => return Some(expr),
-                _ => return self.callback_returns_element(expr).then_some(expr),
+                Expr::Ident(_) if memo => return Some((expr, None)),
+                _ => {
+                    let props_type =
+                        match call.type_args.as_deref().map(|args| args.params.as_slice()) {
+                            Some([_, props]) if !memo => Some(props.as_ref()),
+                            _ => None,
+                        };
+                    return self
+                        .callback_returns_element(expr)
+                        .then_some((expr, props_type));
+                }
             }
         }
     }
@@ -535,12 +603,16 @@ impl<'a> ReactWrapperCallees<'a> {
         let Expr::Ident(root) = root else {
             return false;
         };
-        self.imports
-            .get(&root.to_id())
-            .is_some_and(|(package, name)| {
-                matches!(package, ImportPackage::BaseUi | ImportPackage::External)
-                    && (is_member || !matches!(name, ImportName::Namespace))
-            })
+        self.value_import(&root.to_id()).is_some_and(|import| {
+            matches!(
+                import.package,
+                ImportPackage::BaseUi | ImportPackage::External
+            ) && (is_member || !matches!(import.name, ImportName::Namespace))
+        })
+    }
+
+    fn value_import(&self, id: &Id) -> Option<&ReactDiscoveryImport> {
+        self.imports.get(id).filter(|import| !import.type_only)
     }
 
     fn matches(&self, callee: &Callee, package: ImportPackage, expected: &str) -> bool {
@@ -548,23 +620,18 @@ impl<'a> ReactWrapperCallees<'a> {
             return false;
         };
         match &**expr {
-            Expr::Ident(ident) => self
-                .imports
-                .get(&ident.to_id())
-                .is_some_and(|(source, name)| {
-                    *source == package
-                        && matches!(name, ImportName::Named(name) if name == expected)
-                }),
+            Expr::Ident(ident) => self.value_import(&ident.to_id()).is_some_and(|import| {
+                import.package == package
+                    && matches!(&import.name, ImportName::Named(name) if name == expected)
+            }),
             Expr::Member(member)
                 if let Expr::Ident(object) = &*member.obj
                     && matches!(&member.prop, MemberProp::Ident(prop) if prop.sym == expected) =>
             {
-                self.imports
-                    .get(&object.to_id())
-                    .is_some_and(|(source, name)| {
-                        *source == package
-                            && matches!(name, ImportName::Default | ImportName::Namespace)
-                    })
+                self.value_import(&object.to_id()).is_some_and(|import| {
+                    import.package == package
+                        && matches!(import.name, ImportName::Default | ImportName::Namespace)
+                })
             }
             _ => false,
         }

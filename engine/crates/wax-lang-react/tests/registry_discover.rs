@@ -1619,6 +1619,240 @@ fn discover_registry_details_extracts_inline_props_type_literal() -> io::Result<
 }
 
 #[test]
+fn discover_registry_details_reads_forward_ref_generic_props() -> io::Result<()> {
+    let details = discover_documented_button(
+        r#"import React from "react";
+interface CardProps { size?: "1" | "2" }
+export const Button = React.forwardRef<HTMLDivElement, CardProps>((props, ref) =>
+  <div data-size={props.size} ref={ref} />
+);
+"#,
+    )?;
+    let signature = details.signature.unwrap();
+
+    assert_eq!(
+        signature.type_text.as_deref(),
+        Some("export const Button = React.forwardRef<HTMLDivElement, CardProps>((props, ref) =>")
+    );
+    assert_eq!(
+        serde_json::to_value(signature.parameters).unwrap(),
+        serde_json::json!([{
+            "name": "size",
+            "type_text": "\"1\" | \"2\"",
+            "type_kind": "enum",
+            "allowed_values": ["1", "2"],
+            "required": false
+        }])
+    );
+    assert!(details.field_gaps.is_empty(), "{:?}", details.field_gaps);
+    Ok(())
+}
+
+#[test]
+fn discover_registry_details_reads_react_function_component_annotations() -> io::Result<()> {
+    for (import, annotation) in [
+        (r#"import React from "react";"#, "React.FC"),
+        (r#"import * as UI from "react";"#, "UI.FunctionComponent"),
+        (r#"import { FC } from "react";"#, "FC"),
+        (
+            r#"import { FunctionComponent as Component } from "react";"#,
+            "Component",
+        ),
+        (r#"import type { FC } from "react";"#, "FC"),
+        (
+            r#"import { type FunctionComponent } from "react";"#,
+            "FunctionComponent",
+        ),
+    ] {
+        let details = discover_documented_button(&format!(
+            r#"{import}
+type RootProps = {{ label: string }};
+export const Button: {annotation}<RootProps> = (props) => <button>{{props.label}}</button>;
+"#
+        ))?;
+
+        assert_eq!(
+            serde_json::to_value(details.signature.unwrap().parameters).unwrap(),
+            serde_json::json!([{
+                "name": "label", "type_text": "string", "type_kind": "string", "required": true
+            }]),
+            "{import} {annotation}"
+        );
+        assert!(details.field_gaps.is_empty(), "{:?}", details.field_gaps);
+    }
+    Ok(())
+}
+
+#[test]
+fn discover_registry_details_keeps_local_fc_props_through_memo() -> io::Result<()> {
+    let details = discover_documented_button(
+        r#"import { memo, type FC } from "react";
+const Base: FC<{ label: string }> = ({ label = "Save" }) => <button>{label}</button>;
+export const Button = memo(Base);
+"#,
+    )?;
+
+    assert_eq!(
+        serde_json::to_value(details.signature.unwrap().parameters).unwrap(),
+        serde_json::json!([{
+            "name": "label", "type_text": "string", "type_kind": "string",
+            "default": "\"Save\"", "required": false
+        }])
+    );
+    assert!(details.field_gaps.is_empty(), "{:?}", details.field_gaps);
+    Ok(())
+}
+
+#[test]
+fn discover_registry_details_keeps_inherited_gap_for_nested_forward_ref_props() -> io::Result<()> {
+    let details = discover_documented_button(
+        r#"import { forwardRef as withRef, memo } from "react";
+interface BaseProps { id: string }
+interface ButtonProps extends BaseProps { label: string }
+export const Button = memo(withRef<HTMLButtonElement, ButtonProps>((props, ref) =>
+  <button ref={ref}>{props.label}</button>
+));
+"#,
+    )?;
+
+    assert_eq!(details.status, RegistryExtractionStatus::Partial);
+    assert_eq!(
+        serde_json::to_value(details.signature.unwrap().parameters).unwrap(),
+        serde_json::json!([{"name": "label", "type_text": "string", "required": true}])
+    );
+    assert_eq!(
+        serde_json::to_value(details.field_gaps).unwrap(),
+        serde_json::json!([{
+            "field": "signature.parameters",
+            "reason": "props type `ButtonProps` inherits fields that require type resolution"
+        }])
+    );
+    Ok(())
+}
+
+#[test]
+fn discover_registry_details_prefers_parameter_annotations_to_props_fallbacks() -> io::Result<()> {
+    let details = discover_documented_button(
+        r#"import { forwardRef } from "react";
+type OtherProps = { other: number };
+export const Button = forwardRef<HTMLButtonElement, OtherProps>(
+  ({ label = "Save" }: { label: string }, ref) => <button ref={ref}>{label}</button>
+);
+"#,
+    )?;
+
+    assert_eq!(
+        serde_json::to_value(details.signature.unwrap().parameters).unwrap(),
+        serde_json::json!([{
+            "name": "label", "type_text": "string", "type_kind": "string",
+            "default": "\"Save\"", "required": false
+        }])
+    );
+    assert!(details.field_gaps.is_empty(), "{:?}", details.field_gaps);
+    Ok(())
+}
+
+#[test]
+fn discover_registry_details_requires_a_react_value_import_for_forward_ref() -> io::Result<()> {
+    for declaration in [
+        "function forwardRef<T, P>(callback: (props: P) => unknown) { return callback; }",
+        r#"import { forwardRef } from "other";"#,
+        r#"import type { forwardRef } from "react";"#,
+    ] {
+        let details = discover_documented_button(&format!(
+            r#"{declaration}
+export const Button = forwardRef<HTMLButtonElement, {{ label: string }}>(
+  (props) => <button>{{props.label}}</button>
+);
+"#
+        ))?;
+        assert!(details.signature.is_none(), "{declaration}");
+    }
+    Ok(())
+}
+
+#[test]
+fn discover_registry_details_keeps_the_gap_without_a_proven_props_type() -> io::Result<()> {
+    for (declaration, button) in [
+        (
+            r#"import { forwardRef } from "react";"#,
+            "Button = forwardRef((props) => <button />)",
+        ),
+        (
+            r#"import { memo } from "react";"#,
+            "Button = memo<Props>((props) => <button />)",
+        ),
+        (
+            r#"import type { FC } from "other";"#,
+            "Button: FC<Props> = (props) => <button />",
+        ),
+        (
+            "type FC<T> = (props: T) => unknown;",
+            "Button: FC<Props> = (props) => <button />",
+        ),
+    ] {
+        let details = discover_documented_button(&format!(
+            r#"{declaration}
+type Props = {{ label: string }};
+export const {button};
+"#
+        ))?;
+        assert!(details.signature.unwrap().parameters.is_empty(), "{button}");
+        assert_eq!(
+            serde_json::to_value(details.field_gaps).unwrap(),
+            serde_json::json!([{
+                "field": "signature.parameters",
+                "reason": "the exported component has no direct props type annotation"
+            }]),
+            "{declaration} {button}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn discover_registry_details_reads_imported_forward_ref_props() -> io::Result<()> {
+    let details = discover_documented_button(
+        r#"import { forwardRef } from "react";
+import type { ImportedProps } from "@acme/ui";
+export const Button = forwardRef<HTMLButtonElement, ImportedProps>((props, ref) =>
+  <button ref={ref} {...props} />
+);
+"#,
+    )?;
+
+    assert_eq!(
+        serde_json::to_value(details.signature.unwrap().parameters).unwrap(),
+        serde_json::json!([{
+            "name": "props", "type_text": "ImportedProps", "package": "@acme/ui", "required": true
+        }])
+    );
+    assert!(details.field_gaps.is_empty(), "{:?}", details.field_gaps);
+    Ok(())
+}
+
+#[test]
+fn discover_registry_details_reads_fc_props_intersections() -> io::Result<()> {
+    let details = discover_documented_button(
+        r#"import type React from "react";
+type LabelProps = { label: string };
+export const Button: React.FunctionComponent<LabelProps & { disabled?: boolean }> =
+  (props) => <button disabled={props.disabled}>{props.label}</button>;
+"#,
+    )?;
+
+    assert_eq!(
+        serde_json::to_value(details.signature.unwrap().parameters).unwrap(),
+        serde_json::json!([
+            {"name": "label", "type_text": "string", "type_kind": "string", "required": true},
+            {"name": "disabled", "type_text": "boolean", "type_kind": "boolean", "required": false}
+        ])
+    );
+    assert!(details.field_gaps.is_empty(), "{:?}", details.field_gaps);
+    Ok(())
+}
+
+#[test]
 fn discover_registry_details_extracts_memo_forward_ref_and_default_exports() -> io::Result<()> {
     let tempdir = tempfile::tempdir()?;
     let src = tempdir.path().join("src");
