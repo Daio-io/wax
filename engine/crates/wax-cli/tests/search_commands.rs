@@ -244,7 +244,8 @@ fn compact_detail_registry() -> &'static str {
         "parameters": [
           { "name": "variant", "type_kind": "enum", "allowed_values": ["solid", "ghost"], "default": "\"solid\"", "required": false, "description": "Visual weight" },
           { "name": "onPress", "type_text": "() => void", "required": true },
-          { "name": "icon", "type_text": "IconName", "package": "@acme/icons" }
+          { "name": "icon", "type_text": "IconName", "package": "@acme/icons" },
+          { "name": "...", "type_text": "React.ComponentProps<\"div\">", "package": "react" }
         ]
       },
       "deprecation": { "message": "Use ActionButton", "replaced_by": "ds.action-button" },
@@ -300,6 +301,7 @@ fn detail_compact_keeps_usable_facts_and_drops_evidence() {
             "param variant?: enum(solid|ghost) = \"solid\" - Visual weight\n",
             "param onPress: () => void\n",
             "param icon: IconName (from @acme/icons)\n",
+            "param ...: React.ComponentProps<\"div\"> (from react)\n",
             "practice: One primary button per view.\n",
             "gap: signature.parameters: spread props need type resolution\n",
             "attachments: 1 (use --format json)\n",

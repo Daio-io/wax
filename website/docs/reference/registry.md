@@ -39,6 +39,20 @@ Known token categories are `color`, `spacing`, `typography`, `radius`,
 `elevation`, `aspect_ratio`, and `unknown`. Registries also accept `ratio`
 and `aspect-ratio` as input spellings for `aspect_ratio`.
 
+### Inherited React props
+
+A signature parameter named `...` represents a base type whose props the
+component also accepts. The parameter's `type_text` is the base type as written
+in source. A signature can list several inherited bases.
+
+For native element props, discovery records `package: "react"` and the base
+requires no gap. For `ComponentProps<typeof X>` in an intersection, when `X`
+is imported, discovery records its import source in `package` and keeps a gap
+for the individual props that it could not extract.
+
+`wax component --compact` displays inherited props as
+`param ...: React.ComponentProps<"div"> (from react)`.
+
 ### Token package identity
 
 Set a token's optional `package` to require import evidence. For React, use
