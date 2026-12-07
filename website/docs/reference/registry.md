@@ -83,13 +83,18 @@ requires compatible origin evidence.
 
 ### React palette tokens
 
-`wax registry discover` for React also reads public palette declarations: a module-level `const`
-whose initializer is an object literal of `#rgb`, `#rgba`, `#rrggbb`,
-`#rrggbbaa`, or `color(display-p3 r g b)` (optionally `/ alpha`) string values,
-exported through the package's public entry points. Each property becomes a
-package-scoped `color` token such as `token:@radix-ui/colors#blue.blue9`, with
-source evidence. Objects with spreads, computed keys, methods, shorthand, or
-duplicate keys, and values outside those literal forms, are skipped. Rediscovery
+`wax registry discover` for React reads module-level `const` palettes exported
+through a package's public entry points. It recognizes object and array literals
+containing `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, or `color(display-p3 r g b)`
+(optionally `/ alpha`) strings. Each recognized shade becomes a package-scoped
+`color` token with source evidence. Named properties, nonnegative integer keys,
+and array indices produce dotted keys like `blue.blue9`, `indexed.500`, and
+`tuple.0`. With a matching import, `indexed[500]` and `indexed['500']` resolve to
+the same token.
+
+Objects with spreads, computed keys, methods, shorthand, or duplicate keys are
+skipped, as are arrays with spreads. Array holes and non-color values keep their
+positions, so later colors retain their original indices. Rediscovery
 refreshes a value only while it still equals the generated literal recorded in
 `details.discovered_literal_value`; authored or cleared values are preserved.
 A registry with only `tokens` (no `components`) is a valid scan input.

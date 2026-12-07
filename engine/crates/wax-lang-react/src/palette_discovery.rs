@@ -1,10 +1,11 @@
 //! Color tokens proven by public React palette declarations.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use swc_common::Spanned;
+use swc_common::{Span, Spanned};
 use swc_ecma_ast::{
-    Decl, Expr, KeyValueProp, Lit, ModuleDecl, ModuleItem, Pat, Prop, PropName, PropOrSpread, Stmt,
+    ArrayLit, Decl, Expr, Lit, ModuleDecl, ModuleItem, Pat, Prop, PropName, PropOrSpread, Stmt,
     VarDeclKind,
 };
 use wax_contract::{
@@ -17,6 +18,7 @@ use wax_lang_api::{
 };
 
 use crate::discover::{DamagedReactSources, ParsedReactSourceFile, ReactDiscoverError};
+use crate::palette_key::integer_segment;
 use crate::public_exports::PublicExports;
 use crate::swc_parse::ParsedReactModule;
 
@@ -215,7 +217,7 @@ fn complete_details() -> RegistryDetails {
     }
 }
 
-type PaletteProperty<'a> = (&'a str, &'a str, RegistrySourceEvidence);
+type PaletteProperty<'a> = (Cow<'a, str>, &'a str, RegistrySourceEvidence);
 
 fn palette_declarations<'a>(
     parsed: &'a ParsedReactModule,
@@ -256,6 +258,7 @@ fn palette_properties<'a>(
             Expr::TsTypeAssertion(wrapper) => &wrapper.expr,
             Expr::TsSatisfies(wrapper) => &wrapper.expr,
             Expr::Object(object) => break object,
+            Expr::Array(array) => return palette_elements(array, parsed),
             _ => return None,
         };
     };
@@ -269,14 +272,39 @@ fn palette_properties<'a>(
             return None;
         };
         let name = match &pair.key {
-            PropName::Ident(name) => name.sym.as_ref(),
-            PropName::Str(name) => name.value.as_str()?,
+            PropName::Ident(name) => Cow::Borrowed(name.sym.as_str()),
+            PropName::Str(name) => Cow::Borrowed(name.value.as_str()?),
+            PropName::Num(name) => Cow::Owned(integer_segment(name.value)?),
             _ => return None,
         };
-        if !names.insert(name) {
+        if !names.insert(name.clone()) {
             return None;
         }
-        if let Some(property) = literal_property(parsed, name, pair) {
+        if let Some(property) = literal_property(parsed, name, &pair.value, pair.span()) {
+            properties.push(property);
+        }
+    }
+    Some(properties)
+}
+
+fn palette_elements<'a>(
+    array: &'a ArrayLit,
+    parsed: &ParsedReactModule,
+) -> Option<Vec<PaletteProperty<'a>>> {
+    let mut properties = Vec::new();
+    for (index, element) in array.elems.iter().enumerate() {
+        let Some(element) = element else {
+            continue;
+        };
+        if element.spread.is_some() {
+            return None;
+        }
+        if let Some(property) = literal_property(
+            parsed,
+            Cow::Owned(index.to_string()),
+            &element.expr,
+            element.span(),
+        ) {
             properties.push(property);
         }
     }
@@ -285,17 +313,18 @@ fn palette_properties<'a>(
 
 fn literal_property<'a>(
     parsed: &ParsedReactModule,
-    name: &'a str,
-    pair: &'a KeyValueProp,
+    name: Cow<'a, str>,
+    expr: &'a Expr,
+    span: Span,
 ) -> Option<PaletteProperty<'a>> {
-    let Expr::Lit(Lit::Str(literal)) = pair.value.as_ref() else {
+    let Expr::Lit(Lit::Str(literal)) = expr else {
         return None;
     };
     let value = literal
         .value
         .as_str()
         .filter(|value| color_literal(value))?;
-    let (start_line, end_line) = parsed.source_lines_from_span(pair.span())?;
+    let (start_line, end_line) = parsed.source_lines_from_span(span)?;
     Some((
         name,
         value,
