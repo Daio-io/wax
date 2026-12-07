@@ -847,16 +847,7 @@ fn collect_props_definitions(
         let mut parameters = parameters_from_members(parsed, members, imports, enum_values);
         let mut inherited = false;
         for base in bases {
-            let name = match base.expr.as_ref() {
-                Expr::Ident(ident) => react_type_export(imports, ident, None),
-                Expr::Member(member) => match (member.obj.as_ref(), &member.prop) {
-                    (Expr::Ident(ident), MemberProp::Ident(prop)) => {
-                        react_type_export(imports, ident, Some(&prop.sym))
-                    }
-                    _ => None,
-                },
-                _ => None,
-            };
+            let name = react_export_for_expr(imports, base.expr.as_ref());
             if name.is_some_and(|name| native_react_base(name, base.type_args.as_deref())) {
                 parameters.push(inherited_parameter(parsed, base.span, "react"));
             } else {
@@ -1238,24 +1229,18 @@ fn flattened_intersection_members(ty: &TsType) -> impl Iterator<Item = &TsType> 
     })
 }
 
+const INHERITED_PARAMETER_NAME: &str = "...";
+
 enum ReactBase<'a> {
     Native,
-    Imported(&'a str),
+    Imported(Option<&'a str>),
 }
 
 fn react_base_reference<'a>(imports: &'a ImportPackages, ty: &TsType) -> Option<ReactBase<'a>> {
     let TsType::TsTypeRef(reference) = ty else {
         return None;
     };
-    let name = match &reference.type_name {
-        TsEntityName::Ident(ident) => react_type_export(imports, ident, None),
-        TsEntityName::TsQualifiedName(qualified) => {
-            let TsEntityName::Ident(ident) = &qualified.left else {
-                return None;
-            };
-            react_type_export(imports, ident, Some(&qualified.right.sym))
-        }
-    }?;
+    let name = react_export_for_entity(imports, &reference.type_name)?;
     let type_params = reference.type_params.as_deref();
     if native_react_base(name, type_params) {
         return Some(ReactBase::Native);
@@ -1263,14 +1248,36 @@ fn react_base_reference<'a>(imports: &'a ImportPackages, ty: &TsType) -> Option<
     let [arg] = type_params?.params.as_slice() else {
         return None;
     };
-    if name == "ComponentProps"
-        && let TsType::TsTypeQuery(query) = unparenthesized_type(arg)
-        && let TsTypeQueryExpr::TsEntityName(TsEntityName::Ident(ident)) = &query.expr_name
-        && let Some(binding) = imports.get(&ident.to_id())
+    if matches!(
+        name,
+        "ComponentProps" | "ComponentPropsWithoutRef" | "ComponentPropsWithRef"
+    ) && let TsType::TsTypeQuery(query) = unparenthesized_type(arg)
+        && let Some(binding) = imported_type_query_binding(imports, &query.expr_name)
     {
-        return Some(ReactBase::Imported(&binding.source));
+        return Some(ReactBase::Imported(if binding.report_package {
+            Some(binding.source.as_str())
+        } else {
+            None
+        }));
     }
     None
+}
+
+fn imported_type_query_binding<'a>(
+    imports: &'a ImportPackages,
+    expr: &TsTypeQueryExpr,
+) -> Option<&'a ImportedBinding> {
+    let TsTypeQueryExpr::TsEntityName(entity) = expr else {
+        return None;
+    };
+    let ident = match entity {
+        TsEntityName::Ident(ident) => ident,
+        TsEntityName::TsQualifiedName(qualified) => match &qualified.left {
+            TsEntityName::Ident(ident) => ident,
+            TsEntityName::TsQualifiedName(_) => return None,
+        },
+    };
+    imports.get(&ident.to_id())
 }
 
 fn react_type_export<'a>(
@@ -1288,6 +1295,33 @@ fn react_type_export<'a>(
     }
 }
 
+fn react_export_for_expr<'a>(imports: &'a ImportPackages, expr: &'a Expr) -> Option<&'a str> {
+    let (ident, member) = match expr {
+        Expr::Ident(ident) => (ident, None),
+        Expr::Member(member) => match (member.obj.as_ref(), &member.prop) {
+            (Expr::Ident(ident), MemberProp::Ident(prop)) => (ident, Some(&*prop.sym)),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    react_type_export(imports, ident, member)
+}
+
+fn react_export_for_entity<'a>(
+    imports: &'a ImportPackages,
+    entity: &'a TsEntityName,
+) -> Option<&'a str> {
+    match entity {
+        TsEntityName::Ident(ident) => react_type_export(imports, ident, None),
+        TsEntityName::TsQualifiedName(qualified) => {
+            let TsEntityName::Ident(ident) = &qualified.left else {
+                return None;
+            };
+            react_type_export(imports, ident, Some(&qualified.right.sym))
+        }
+    }
+}
+
 fn native_react_base(name: &str, type_params: Option<&TsTypeParamInstantiation>) -> bool {
     let Some([arg]) = type_params.map(|args| args.params.as_slice()) else {
         return false;
@@ -1302,7 +1336,7 @@ fn native_react_base(name: &str, type_params: Option<&TsTypeParamInstantiation>)
 
 fn inherited_parameter(parsed: &ParsedReactModule, span: Span, package: &str) -> RegistryParameter {
     RegistryParameter {
-        name: "...".to_owned(),
+        name: INHERITED_PARAMETER_NAME.to_owned(),
         type_text: parsed.source_slice_from_span(span),
         package: Some(package.to_owned()),
         type_kind: None,
@@ -1347,22 +1381,24 @@ fn intersection_facts(
                     source.trim()
                 )));
             }
-            let package = match base {
-                Some(ReactBase::Native) => "react",
-                Some(ReactBase::Imported(package)) => package,
+            let (package, is_native) = match base {
+                Some(ReactBase::Native) => (Some("react"), true),
+                Some(ReactBase::Imported(package)) => (package, false),
                 None => continue,
             };
-            (
-                vec![inherited_parameter(parsed, member.span(), package)],
-                Vec::new(),
-            )
+            let mut parameter =
+                inherited_parameter(parsed, member.span(), package.unwrap_or("react"));
+            if !is_native && package.is_none() {
+                parameter.package = None;
+            }
+            (vec![parameter], Vec::new())
         };
         gaps.extend(member_gaps);
         for fact in facts {
-            if let Some(existing) = parameters
-                .iter_mut()
-                .find(|p| p.name == fact.name && (p.name != "..." || p.type_text == fact.type_text))
-            {
+            if let Some(existing) = parameters.iter_mut().find(|p| {
+                p.name == fact.name
+                    && (p.name != INHERITED_PARAMETER_NAME || p.type_text == fact.type_text)
+            }) {
                 *existing = fact;
             } else {
                 parameters.push(fact);

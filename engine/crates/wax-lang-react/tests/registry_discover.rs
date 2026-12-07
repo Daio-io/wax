@@ -3923,6 +3923,52 @@ export function Button(props:
 }
 
 #[test]
+fn discover_intersection_omits_package_for_in_root_imported_base() -> io::Result<()> {
+    let details = discover_button_with_sources(
+        r#"import * as React from "react";
+import { ButtonPrimitive } from "./button-primitive";
+export function Button(props: React.ComponentProps<typeof ButtonPrimitive> & { label: string }) {
+    return <button />;
+}"#,
+        &[(
+            "src/button-primitive.tsx",
+            "export function ButtonPrimitive() { return null; }",
+        )],
+    )?;
+    let parameters = details.signature.unwrap().parameters;
+    assert_eq!(
+        serde_json::to_value(parameters).unwrap(),
+        serde_json::json!([
+            {"name": "...", "type_text": "React.ComponentProps<typeof ButtonPrimitive>"},
+            {"name": "label", "type_text": "string", "type_kind": "string", "required": true}
+        ])
+    );
+    Ok(())
+}
+
+#[test]
+fn discover_intersection_records_qualified_imported_component_props_bases() -> io::Result<()> {
+    let details = discover_documented_button(
+        r#"import * as React from "react";
+import * as DialogPrimitive from "@radix-ui/react-dialog";
+export function Button(props:
+    React.ComponentPropsWithoutRef<typeof DialogPrimitive.Root> &
+    React.ComponentPropsWithRef<typeof DialogPrimitive.Content> & { label: string }
+) { return <button />; }"#,
+    )?;
+    assert_eq!(
+        serde_json::to_value(details.signature.unwrap().parameters).unwrap(),
+        serde_json::json!([
+            {"name": "...", "type_text": "React.ComponentPropsWithoutRef<typeof DialogPrimitive.Root>", "package": "@radix-ui/react-dialog"},
+            {"name": "...", "type_text": "React.ComponentPropsWithRef<typeof DialogPrimitive.Content>", "package": "@radix-ui/react-dialog"},
+            {"name": "label", "type_text": "string", "type_kind": "string", "required": true}
+        ])
+    );
+    assert_eq!(details.field_gaps.len(), 2);
+    Ok(())
+}
+
+#[test]
 fn discover_button_intersection_extracts_cva_variants() -> io::Result<()> {
     let details = discover_documented_button(
         r#"import * as React from "react";
