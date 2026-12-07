@@ -3087,22 +3087,26 @@ export const spread = ['#aaa', ...tuple, '#bbb'];
 }
 
 #[test]
-fn scans_unscoped_palette_indices_through_bracket_references() -> io::Result<()> {
+fn unscoped_palette_discovery_preserves_legacy_bracket_keys() -> io::Result<()> {
     let fixture = tempfile::tempdir()?;
     let root = fixture.path();
     fs::write(
         root.join("index.ts"),
-        "export const tuple = ['#abc', '#def'] as const;\n",
+        "export const tuple = ['#abc'] as const;\n",
     )?;
-    let discovered = discover_registry_details(&palette_request(root, &["."]))
-        .expect("discover unscoped palette");
-    assert!(
-        discovered
-            .document
-            .tokens
-            .iter()
-            .any(|token| token.id == "token:tuple.0")
-    );
+    let mut request = palette_request(root, &["."]);
+    request.registry = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "tokens": [{"id": "legacy-tuple", "key": "tuple[0]", "category": "color"}]
+    }))?;
+    let discovered = discover_registry_details(&request).expect("discover unscoped palette");
+    let palette_token = discovered
+        .document
+        .tokens
+        .iter()
+        .find(|token| token.id == "token:tuple.0")
+        .expect("palette token should be discovered");
+    assert_eq!(palette_token.key, "tuple.0");
     fs::write(
         root.join("registry.json"),
         serde_json::to_vec(&discovered.document)?,
@@ -3118,16 +3122,17 @@ fn scans_unscoped_palette_indices_through_bracket_references() -> io::Result<()>
             api_version: WIRE_API_VERSION,
             language_id: "react".try_into().unwrap(),
             repo_root: root.display().to_string(),
-            snapshot_id: "unscoped-palette".to_owned(),
+            snapshot_id: "unscoped-palette-legacy-key".to_owned(),
             config: serde_json::from_value(serde_json::json!({
                 "registry": "registry.json",
                 "roots": ["."]
             }))
             .unwrap(),
         })
-        .unwrap();
+        .expect("discovered registry should scan despite legacy exact key");
 
     assert_eq!(facts.counts.tokens.token_references_by_category.color, 1);
+    assert_eq!(facts.token_sites[0].token_id, "legacy-tuple");
     Ok(())
 }
 

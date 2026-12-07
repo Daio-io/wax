@@ -89,8 +89,8 @@ containing `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, or `color(display-p3 r g b)`
 (optionally `/ alpha`) strings. Each recognized shade becomes a package-scoped
 `color` token with source evidence. Named properties, nonnegative integer keys,
 and array indices produce dotted keys like `blue.blue9`, `indexed.500`, and
-`tuple.0`. With a matching import, `indexed[500]` and `indexed['500']` resolve to
-the same token.
+`tuple.0`. With a matching package import, `indexed[500]` and `indexed['500']`
+resolve to the same token. Unscoped tokens keep legacy exact-source matching.
 
 Objects with spreads, computed keys, methods, shorthand, or duplicate keys are
 skipped, as are arrays with spreads. Array holes and non-color values keep their
