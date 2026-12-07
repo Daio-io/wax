@@ -196,6 +196,7 @@ pub fn discover_registry_details(
 struct ComponentImpl<'a> {
     signature_span: Option<Span>,
     parameter: Option<&'a Pat>,
+    props_type: Option<&'a TsType>,
 }
 
 fn component_declarations(
@@ -207,7 +208,7 @@ fn component_declarations(
     let variants = collect_variant_definitions(parsed);
     let props = collect_props_definitions(parsed, imports, enum_values, &variants);
     let wrapper_callees = react_wrapper_callees(&parsed.module.body);
-    let locals = local_component_impls(parsed);
+    let locals = local_component_impls(parsed, &wrapper_callees);
     let named_exports = local_named_value_exports(&parsed.module.body);
     let mut declarations = BTreeMap::new();
     let mut record = |name: String, fallback_symbol, span, implementation: ComponentImpl<'_>| {
@@ -257,6 +258,7 @@ fn component_declarations(
                                 &function.function,
                             )),
                             parameter: function.function.params.first().map(|param| &param.pat),
+                            props_type: None,
                         },
                     );
                 }
@@ -288,6 +290,7 @@ fn component_declarations(
                                 ComponentImpl {
                                     signature_span: None,
                                     parameter: None,
+                                    props_type: None,
                                 },
                             );
                             continue;
@@ -300,9 +303,12 @@ fn component_declarations(
                         } else {
                             span
                         };
-                        if let Some(implementation) =
+                        if let Some(mut implementation) =
                             component_impl_from_expr(init, span, &locals, &wrapper_callees)
                         {
+                            implementation.props_type = wrapper_callees
+                                .component_annotation_props(&declarator.name)
+                                .or(implementation.props_type);
                             let fallback = is_direct(&name).then(|| name.clone());
                             record(name, fallback, span, implementation);
                         }
@@ -335,6 +341,7 @@ fn component_declarations(
                                         .params
                                         .first()
                                         .map(|param| &param.pat),
+                                    props_type: None,
                                 },
                             );
                         }
@@ -405,7 +412,10 @@ fn local_named_value_exports(items: &[ModuleItem]) -> BTreeSet<&str> {
     names
 }
 
-fn local_component_impls(parsed: &ParsedReactModule) -> BTreeMap<String, ComponentImpl<'_>> {
+fn local_component_impls<'a>(
+    parsed: &'a ParsedReactModule,
+    wrapper_callees: &ReactWrapperCallees<'a>,
+) -> BTreeMap<String, ComponentImpl<'a>> {
     let mut locals = BTreeMap::new();
     for item in &parsed.module.body {
         let decl = match item {
@@ -424,6 +434,7 @@ fn local_component_impls(parsed: &ParsedReactModule) -> BTreeMap<String, Compone
                             &function.function,
                         )),
                         parameter,
+                        props_type: None,
                     },
                 );
             }
@@ -436,7 +447,14 @@ fn local_component_impls(parsed: &ParsedReactModule) -> BTreeMap<String, Compone
                         continue;
                     };
                     if let Some(implementation) = direct_function_impl(init) {
-                        locals.insert(name, implementation);
+                        locals.insert(
+                            name,
+                            ComponentImpl {
+                                props_type: wrapper_callees
+                                    .component_annotation_props(&declarator.name),
+                                ..implementation
+                            },
+                        );
                     }
                 }
             }
@@ -457,7 +475,7 @@ fn component_impl_from_expr<'a>(
             signature_span: implementation
                 .signature_span
                 .map(|span| Span::new(export_span.lo, span.hi)),
-            parameter: implementation.parameter,
+            ..implementation
         });
     }
     if let Some((_, implementation)) =
@@ -473,6 +491,7 @@ fn component_impl_from_expr<'a>(
     Some(ComponentImpl {
         signature_span: None,
         parameter,
+        props_type: None,
     })
 }
 
@@ -486,7 +505,8 @@ fn react_wrapper_component<'a>(
     locals: &BTreeMap<String, ComponentImpl<'a>>,
     wrapper_callees: &ReactWrapperCallees<'a>,
 ) -> Option<(Option<String>, ComponentImpl<'a>)> {
-    match wrapper_callees.wrapper_target(expr)? {
+    let (target, props_type) = wrapper_callees.wrapper_target_with_props(expr)?;
+    let (name, mut implementation) = match target {
         Expr::Ident(ident) => locals
             .get(ident.sym.as_ref())
             .copied()
@@ -495,7 +515,9 @@ fn react_wrapper_component<'a>(
             inline_function_component(callback, export_span)
                 .map(|implementation| (None, implementation))
         }),
-    }
+    }?;
+    implementation.props_type = implementation.props_type.or(props_type);
+    Some((name, implementation))
 }
 
 fn named_inline_function_component<'a>(
@@ -512,6 +534,7 @@ fn named_inline_function_component<'a>(
         ComponentImpl {
             signature_span: Some(signature_span_for_function(export_span, &function.function)),
             parameter,
+            props_type: None,
         },
     ))
 }
@@ -523,11 +546,13 @@ fn inline_function_component<'a>(expr: &'a Expr, export_span: Span) -> Option<Co
             Some(ComponentImpl {
                 signature_span: Some(signature_span_for_function(export_span, &function.function)),
                 parameter,
+                props_type: None,
             })
         }
         Expr::Arrow(arrow) => Some(ComponentImpl {
             signature_span: Some(Span::new(export_span.lo, arrow.body.span().lo)),
             parameter: arrow.params.first(),
+            props_type: None,
         }),
         _ => None,
     }
@@ -538,6 +563,7 @@ fn direct_function_impl(expr: &Expr) -> Option<ComponentImpl<'_>> {
         Expr::Arrow(arrow) => Some(ComponentImpl {
             signature_span: Some(Span::new(arrow.span().lo, arrow.body.span().lo)),
             parameter: arrow.params.first(),
+            props_type: None,
         }),
         Expr::Fn(function) => {
             let parameter = function.function.params.first().map(|param| &param.pat);
@@ -547,6 +573,7 @@ fn direct_function_impl(expr: &Expr) -> Option<ComponentImpl<'_>> {
                     &function.function,
                 )),
                 parameter,
+                props_type: None,
             })
         }
         _ => None,
@@ -570,6 +597,7 @@ fn class_implementation(span: Span, class: &swc_ecma_ast::Class) -> ComponentImp
                 .map_or(span.hi, |member| member.span().lo),
         )),
         parameter: None,
+        props_type: None,
     }
 }
 
@@ -964,9 +992,17 @@ fn component_details(
     let ComponentImpl {
         signature_span,
         parameter,
+        props_type,
     } = implementation;
-    let (props_type_text, mut parameters, mut field_gaps) =
-        signature_facts(parsed, parameter, props, imports, enum_values, variants);
+    let (props_type_text, mut parameters, mut field_gaps) = signature_facts(
+        parsed,
+        parameter,
+        props_type,
+        props,
+        imports,
+        enum_values,
+        variants,
+    );
     let type_text = signature_span
         .and_then(|span| parsed.source_slice_from_span(span))
         .map(|text| text.trim().to_owned());
@@ -1037,6 +1073,7 @@ fn component_details(
 fn signature_facts(
     parsed: &ParsedReactModule,
     parameter: Option<&Pat>,
+    props_type: Option<&TsType>,
     props: &HashMap<Id, PropsDefinition>,
     imports: &ImportPackages,
     enum_values: &EnumValues,
@@ -1046,17 +1083,17 @@ fn signature_facts(
     Vec<RegistryParameter>,
     Vec<RegistryFieldGap>,
 ) {
-    let Some(parameter) = parameter else {
+    let Some(props_type) = parameter
+        .and_then(pat_type_annotation)
+        .map(|annotation| annotation.type_ann.as_ref())
+        .or(props_type)
+    else {
         return (None, Vec::new(), Vec::new());
     };
-    let type_annotation = pat_type_annotation(parameter);
-    let type_text = type_annotation
-        .and_then(|annotation| parsed.source_slice_from_span(annotation.type_ann.span()))
+    let type_text = parsed
+        .source_slice_from_span(props_type.span())
         .map(|text| text.trim().to_owned());
-    let Some(annotation) = type_annotation else {
-        return (type_text, Vec::new(), Vec::new());
-    };
-    let ident = match &*annotation.type_ann {
+    let ident = match props_type {
         TsType::TsTypeLit(literal) => {
             return (
                 type_text,
@@ -1216,7 +1253,7 @@ fn parameter_gap(reason: String) -> RegistryFieldGap {
 }
 
 fn imported_props_parameters(
-    parameter: &Pat,
+    parameter: Option<&Pat>,
     type_text: Option<String>,
     package: Option<String>,
 ) -> (
@@ -1224,9 +1261,13 @@ fn imported_props_parameters(
     Vec<RegistryParameter>,
     Vec<RegistryFieldGap>,
 ) {
-    let parameters = match parameter {
-        Pat::Object(_) => vec![RegistryParameter {
-            name: "props".to_owned(),
+    let name = match parameter {
+        None | Some(Pat::Object(_)) => Some("props"),
+        Some(parameter) => pat_name(parameter),
+    };
+    let parameters = name
+        .map(|name| RegistryParameter {
+            name: name.to_owned(),
             type_text: type_text.clone(),
             package,
             type_kind: None,
@@ -1235,22 +1276,9 @@ fn imported_props_parameters(
             default: None,
             required: Some(true),
             extra: Map::new(),
-        }],
-        _ => pat_name(parameter)
-            .into_iter()
-            .map(|name| RegistryParameter {
-                name: name.to_owned(),
-                type_text: type_text.clone(),
-                package: package.clone(),
-                type_kind: None,
-                allowed_values: Vec::new(),
-                description: None,
-                default: None,
-                required: Some(true),
-                extra: Map::new(),
-            })
-            .collect(),
-    };
+        })
+        .into_iter()
+        .collect();
     (type_text, parameters, Vec::new())
 }
 

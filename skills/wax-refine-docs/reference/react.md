@@ -57,13 +57,24 @@ export interface AcmeButtonProps {
 }
 ```
 
-Wax reads members from the type annotation on the component's first parameter
-when it is:
+Wax chooses the props source in this order:
+
+1. A type annotation on the component's first parameter, when it is:
 
 - a local `interface` **without `extends`**,
 - a local `type X = { ... }` object literal,
 - an inline object type, or
 - an intersection written inline or in a local type alias.
+2. The second type argument to a proven React `forwardRef<E, P>(...)` call.
+3. A component variable's `React.FC<P>`, `FC<P>`,
+   `React.FunctionComponent<P>`, or `FunctionComponent<P>` annotation from a
+   proven React import. For memoized components, the exported component's
+   annotation takes precedence over an annotation on its wrapped local
+   component.
+
+The parameter annotation takes precedence over wrapper generics and component
+annotations. Wrapper generics and component annotations are fallbacks when the
+component has no supported parameter type annotation.
 
 Other props shapes yield these facts.
 
@@ -72,7 +83,7 @@ Other props shapes yield these facts.
 | `interface X extends Y` | Members and descriptions are kept, but `type_kind`/`allowed_values` are cleared and an inherits field gap is recorded. |
 | Intersection (`A & B` or `type X = A & B`) | Wax combines inline objects, local props definitions, and supported `VariantProps` members in source order. A later member replaces duplicate props in their original position. Each unresolved member gets a field gap. |
 | Imported props type | One opaque parameter with no member facts. |
-| No type annotation | No parameters, and a field gap is recorded. |
+| No supported props type annotation | No parameters, and a field gap is recorded. This applies only when none of the parameter, `forwardRef` generic, or component annotation sources above provides a supported props shape. |
 
 Per-prop facts:
 
