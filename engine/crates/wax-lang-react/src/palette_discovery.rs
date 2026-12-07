@@ -48,12 +48,20 @@ pub(crate) fn discover_palette_tokens(
         for (property, value, evidence) in properties {
             let key = format!("{}.{property}", binding.symbol);
             let id = palette_id(binding.package, &key);
+            let aliases = if binding.package.is_none() && integer_segment_str(property).is_some() {
+                vec![
+                    format!("{}[{property}]", binding.symbol),
+                    format!("{}['{property}']", binding.symbol),
+                ]
+            } else {
+                Vec::new()
+            };
             tokens.push(RegistryToken {
                 id,
                 key,
                 package: binding.package.map(str::to_owned),
                 category: TokenCategory::Color,
-                aliases: Vec::new(),
+                aliases,
                 value: Some((*value).to_owned()),
                 css_variants: Vec::new(),
                 metadata: None,
@@ -95,6 +103,10 @@ pub(crate) fn discover_palette_tokens(
         }
     }
     Ok(())
+}
+
+fn integer_segment_str(value: &str) -> Option<()> {
+    (!value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())).then_some(())
 }
 
 fn palette_id(package: Option<&str>, key: &str) -> String {

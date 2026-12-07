@@ -3087,6 +3087,51 @@ export const spread = ['#aaa', ...tuple, '#bbb'];
 }
 
 #[test]
+fn scans_unscoped_palette_indices_through_bracket_references() -> io::Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path();
+    fs::write(
+        root.join("index.ts"),
+        "export const tuple = ['#abc', '#def'] as const;\n",
+    )?;
+    let discovered = discover_registry_details(&palette_request(root, &["."]))
+        .expect("discover unscoped palette");
+    assert!(
+        discovered
+            .document
+            .tokens
+            .iter()
+            .any(|token| token.id == "token:tuple.0")
+    );
+    fs::write(
+        root.join("registry.json"),
+        serde_json::to_vec(&discovered.document)?,
+    )?;
+    fs::write(
+        root.join("App.tsx"),
+        "import { tuple } from './index';\nexport const App = () => <div style={{ color: tuple[0] }} />;\n",
+    )?;
+
+    let facts = ReactLanguage::new()
+        .scan(&wax_lang_api::ScanRequest {
+            request_type: wax_lang_api::ScanRequestType::Scan,
+            api_version: WIRE_API_VERSION,
+            language_id: "react".try_into().unwrap(),
+            repo_root: root.display().to_string(),
+            snapshot_id: "unscoped-palette".to_owned(),
+            config: serde_json::from_value(serde_json::json!({
+                "registry": "registry.json",
+                "roots": ["."]
+            }))
+            .unwrap(),
+        })
+        .unwrap();
+
+    assert_eq!(facts.counts.tokens.token_references_by_category.color, 1);
+    Ok(())
+}
+
+#[test]
 fn duplicate_palette_observations_from_root_entries_are_deduplicated() -> io::Result<()> {
     let fixture = tempfile::tempdir()?;
     let root = fixture.path();
