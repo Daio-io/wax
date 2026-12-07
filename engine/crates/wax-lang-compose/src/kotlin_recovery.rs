@@ -320,10 +320,7 @@ pub(crate) fn recover_parse_passes(
     let root = primary.root_node();
     if !root.has_error() {
         return ParseRecovery {
-            primary_clean: vec![ByteRange {
-                start: 0,
-                end: normalized.len(),
-            }],
+            primary_clean: complement_problem_ranges(normalized.len(), &[]),
             recovered: Vec::new(),
             unresolved_problems: Vec::new(),
         };
@@ -1538,6 +1535,26 @@ mod tests {
         normalize_kotlin_for_parse, recover_parse_passes, safe_recovery_boundaries,
     };
     use crate::kotlin_ast::{new_parser, parse_kotlin_file_permissive};
+
+    #[test]
+    fn clean_primary_tree_returns_one_fully_covered_pass() {
+        let source = b"@Composable fun Chip() {}";
+        let mut parser = new_parser().expect("Kotlin parser");
+        let tree = parser.parse(source, None).expect("Kotlin parse");
+
+        assert!(!tree.root_node().has_error());
+        let recovery = recover_parse_passes(&mut parser, source, &tree);
+
+        assert_eq!(
+            recovery.primary_clean,
+            vec![super::ByteRange {
+                start: 0,
+                end: source.len()
+            }]
+        );
+        assert!(recovery.recovered.is_empty());
+        assert!(recovery.unresolved_problems.is_empty());
+    }
 
     // (file, source, after_name)
     const FIXTURES: &[(&str, &str, &str)] = &[
