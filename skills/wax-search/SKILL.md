@@ -39,6 +39,7 @@ Use `wax` if `command -v wax` finds it; otherwise run every command through
    `wax token`). Lines:
    - `package:` is the import path. `param name?: Type(a|b) = default` lists a
      prop; `?` means optional.
+   - `param ...: <type>` means the component also accepts that type's props.
    - `sibling id Symbol: props` lists parts declared in the same file, such as
      `CardHeader` for `Card`. Use them without fetching each one; fetch a sibling
      only if it is marked `[partial]` and you need its props. Do not use a
@@ -48,9 +49,7 @@ Use `wax` if `command -v wax` finds it; otherwise run every command through
      be shown on one line; rerun with `--format json` if you need it.
    - `gap:` names facts Wax could not extract. Do not read source just because a
      gap exists. Read it only when the task needs that missing fact and you
-     cannot write correct code without it. For example, a gap on
-     `React.ComponentProps<"button">` means the component also takes the normal
-     `<button>` props, which you already know.
+     cannot write correct code without it.
    - `status:` appears only when extraction was not complete.
    - For tokens, use the `key` or alias in code; `value` is evidence only.
      Find spacing, color, and typography tokens with `wax search --kind token`

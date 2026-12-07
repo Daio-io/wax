@@ -3822,17 +3822,102 @@ export function Button({ size = "default", ...props }:
 }"#,
     )?;
     let parameters = details.signature.unwrap().parameters;
-    assert_eq!(parameters.len(), 1);
-    let size = &parameters[0];
+    let [base, size] = parameters.as_slice() else {
+        panic!("expected inherited base and size, got {parameters:?}");
+    };
+    assert_eq!(
+        serde_json::to_value(base).unwrap(),
+        serde_json::json!({
+            "name": "...", "type_text": "React.ComponentProps<\"div\">", "package": "react"
+        })
+    );
     assert_eq!(size.name, "size");
     assert_eq!(size.type_kind, Some(RegistryParameterTypeKind::Enum));
     assert_eq!(size.allowed_values, ["default", "sm"]);
     assert_eq!(size.default.as_deref(), Some(r#""default""#));
-    assert_eq!(details.field_gaps.len(), 1);
-    assert_eq!(details.field_gaps[0].field, "signature.parameters");
+    assert!(details.field_gaps.is_empty());
     assert_eq!(
-        details.field_gaps[0].reason,
-        r#"props intersection member `React.ComponentProps<"div">` requires type resolution"#
+        details.status,
+        wax_contract::RegistryExtractionStatus::Complete
+    );
+    Ok(())
+}
+
+#[test]
+fn discover_interface_preserves_own_props_with_native_base() -> io::Result<()> {
+    let details = discover_documented_button(
+        r#"import React from "react";
+interface ButtonProps extends React.ComponentPropsWithoutRef<"button"> {
+    label: string;
+    tone?: "quiet" | "loud";
+}
+export function Button(props: ButtonProps) { return <button />; }"#,
+    )?;
+    assert_eq!(
+        serde_json::to_value(details.signature.unwrap().parameters).unwrap(),
+        serde_json::json!([
+            {"name": "label", "type_text": "string", "type_kind": "string", "required": true},
+            {"name": "tone", "type_text": "\"quiet\" | \"loud\"", "type_kind": "enum",
+             "allowed_values": ["quiet", "loud"], "required": false},
+            {"name": "...", "type_text": "React.ComponentPropsWithoutRef<\"button\">", "package": "react"}
+        ])
+    );
+    assert!(details.field_gaps.is_empty());
+    assert_eq!(
+        details.status,
+        wax_contract::RegistryExtractionStatus::Complete
+    );
+    Ok(())
+}
+
+#[test]
+fn discover_intersection_keeps_distinct_native_bases() -> io::Result<()> {
+    let details = discover_documented_button(
+        r#"import type { ComponentPropsWithRef as NativeProps, AnchorHTMLAttributes } from "react";
+type Base = NativeProps<"a"> & AnchorHTMLAttributes<HTMLAnchorElement>;
+export function Button(props: Base & NativeProps<"a">) { return <a />; }"#,
+    )?;
+    assert_eq!(
+        serde_json::to_value(details.signature.unwrap().parameters).unwrap(),
+        serde_json::json!([
+            {"name": "...", "type_text": "NativeProps<\"a\">", "package": "react"},
+            {"name": "...", "type_text": "AnchorHTMLAttributes<HTMLAnchorElement>", "package": "react"}
+        ])
+    );
+    assert!(details.field_gaps.is_empty());
+    assert_eq!(
+        details.status,
+        wax_contract::RegistryExtractionStatus::Complete
+    );
+    Ok(())
+}
+
+#[test]
+fn discover_intersection_preserves_local_component_props() -> io::Result<()> {
+    let details = discover_documented_button(
+        r#"import type * as Other from "other";
+import type { ComponentProps as NativeProps } from "react";
+type ComponentProps<Tag> = { label: string };
+export function Button(props:
+    ComponentProps<"div"> & Other.ComponentProps<"div"> & NativeProps<"div" | "span">
+) { return <div />; }"#,
+    )?;
+    assert_eq!(
+        serde_json::to_value(details.signature.unwrap().parameters).unwrap(),
+        serde_json::json!([
+            {"name": "label", "type_text": "string", "type_kind": "string", "required": true}
+        ])
+    );
+    assert_eq!(
+        details
+            .field_gaps
+            .into_iter()
+            .map(|gap| gap.reason)
+            .collect::<Vec<_>>(),
+        [
+            r#"props intersection member `Other.ComponentProps<"div">` requires type resolution"#,
+            r#"props intersection member `NativeProps<"div" | "span">` requires type resolution"#
+        ]
     );
     Ok(())
 }
@@ -3841,6 +3926,7 @@ export function Button({ size = "default", ...props }:
 fn discover_button_intersection_extracts_cva_variants() -> io::Result<()> {
     let details = discover_documented_button(
         r#"import * as React from "react";
+import { Button as ButtonPrimitive } from "@base-ui/react/button";
 import { cva, type VariantProps } from "class-variance-authority";
 const buttonVariants = cva("button", {
     variants: {
@@ -3859,6 +3945,8 @@ export function Button({ variant, size, ...props }:
     assert_eq!(
         serde_json::to_value(details.signature.unwrap().parameters).unwrap(),
         serde_json::json!([
+            {"name": "...", "type_text": "React.ComponentProps<typeof ButtonPrimitive>",
+             "package": "@base-ui/react/button"},
             {
                 "name": "variant", "type_kind": "enum",
                 "allowed_values": ["default", "noShadow", "neutral", "reverse"],
@@ -3886,7 +3974,8 @@ export function Button({ variant, size, ...props }:
 #[test]
 fn discover_intersection_alias_resolves_local_members_and_keeps_gap_evidence() -> io::Result<()> {
     let details = discover_documented_button(
-        r#"import { cva, type VariantProps } from "class-variance-authority";
+        r#"import * as React from "react";
+import { cva, type VariantProps } from "class-variance-authority";
 const v = cva("", { variants: { size: { sm: "", lg: "" } }, defaultVariants: { size: "lg" } });
 type ButtonProps = A & (VariantProps<typeof v> & MoreProps) & { loading?: boolean };
 type MoreProps = React.ComponentProps<"button"> & { label: string };
@@ -3904,6 +3993,7 @@ export function Button({ size = "sm" }: ButtonProps) { return <button />; }"#,
              "default": "\"sm\"", "required": false},
             {"name": "disabled", "type_text": "boolean", "required": false,
              "description": "An inherited interface's own prop."},
+            {"name": "...", "type_text": "React.ComponentProps<\"button\">", "package": "react"},
             {"name": "label", "type_text": "string", "type_kind": "string", "required": true},
             {"name": "loading", "type_text": "boolean", "type_kind": "boolean", "required": false}
         ])
@@ -3914,10 +4004,7 @@ export function Button({ size = "sm" }: ButtonProps) { return <button />; }"#,
             .into_iter()
             .map(|gap| gap.reason)
             .collect::<Vec<_>>(),
-        [
-            "props type `A` inherits fields that require type resolution",
-            r#"props intersection member `React.ComponentProps<"button">` requires type resolution"#
-        ]
+        ["props type `A` inherits fields that require type resolution"]
     );
     Ok(())
 }

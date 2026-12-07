@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 use serde_json::Map;
 use swc_common::{Span, Spanned, comments::CommentKind};
 use swc_ecma_ast::{
-    Decl, DefaultDecl, ExportSpecifier, Expr, Id, ImportSpecifier, ModuleDecl, ModuleExportName,
-    ModuleItem, ObjectPat, ObjectPatProp, Pat, Stmt, TsEntityName, TsEnumMemberId,
-    TsKeywordTypeKind, TsLit, TsType, TsTypeElement, TsUnionOrIntersectionType,
+    Decl, DefaultDecl, ExportSpecifier, Expr, Id, Ident, ImportSpecifier, MemberProp, ModuleDecl,
+    ModuleExportName, ModuleItem, ObjectPat, ObjectPatProp, Pat, Stmt, TsEntityName,
+    TsEnumMemberId, TsKeywordTypeKind, TsLit, TsType, TsTypeElement, TsTypeParamInstantiation,
+    TsTypeQueryExpr, TsUnionOrIntersectionType,
 };
 use wax_contract::{
     RegistryAttachment, RegistryBestPractice, RegistryDeprecation, RegistryDetails,
@@ -601,7 +602,19 @@ fn class_implementation(span: Span, class: &swc_ecma_ast::Class) -> ComponentImp
     }
 }
 
-type ImportPackages = HashMap<Id, Option<String>>;
+type ImportPackages = HashMap<Id, ImportedBinding>;
+
+struct ImportedBinding {
+    source: String,
+    report_package: bool,
+    named_export: Option<String>,
+}
+
+impl ImportedBinding {
+    fn package(&self) -> Option<String> {
+        self.report_package.then(|| self.source.clone())
+    }
+}
 
 fn collect_imports(
     parsed: &ParsedReactModule,
@@ -628,26 +641,33 @@ fn collect_imports(
             .as_ref()
             .is_some_and(|path| damaged_modules.contains(path));
         // Preserve the existing opaque parameter when the target could not be parsed.
-        let package = (!within_roots || damaged).then(|| source.into_owned());
+        let report_package = !within_roots || damaged;
         let target = target.map(|path| path.to_string_lossy().into_owned());
         for specifier in &import.specifiers {
-            let local = match specifier {
-                ImportSpecifier::Default(specifier) => &specifier.local,
-                ImportSpecifier::Namespace(specifier) => &specifier.local,
+            let (local, named_export) = match specifier {
+                ImportSpecifier::Default(specifier) => (&specifier.local, None),
+                ImportSpecifier::Namespace(specifier) => (&specifier.local, None),
                 ImportSpecifier::Named(named) => {
-                    if let Some(target) = &target {
-                        let name = named
-                            .imported
-                            .as_ref()
-                            .map_or_else(|| named.local.sym.to_string(), module_export_name);
-                        if let Some(values) = exported.get(&(target.clone(), name)) {
-                            enum_values.insert(named.local.to_id(), values.clone());
-                        }
+                    let name = named
+                        .imported
+                        .as_ref()
+                        .map_or_else(|| named.local.sym.to_string(), module_export_name);
+                    if let Some(target) = &target
+                        && let Some(values) = exported.get(&(target.clone(), name.clone()))
+                    {
+                        enum_values.insert(named.local.to_id(), values.clone());
                     }
-                    &named.local
+                    (&named.local, Some(name))
                 }
             };
-            imports.insert(local.to_id(), package.clone());
+            imports.insert(
+                local.to_id(),
+                ImportedBinding {
+                    source: source.to_string(),
+                    report_package,
+                    named_export,
+                },
+            );
         }
     }
     imports
@@ -808,14 +828,14 @@ fn collect_props_definitions(
     let mut props = HashMap::new();
     let mut aliases = BTreeMap::new();
     for decl in module_declarations(parsed) {
-        let (id, members, inherited) = match decl {
+        let (id, members, bases) = match decl {
             Decl::TsInterface(interface) => (
                 &interface.id,
                 &interface.body.body,
-                !interface.extends.is_empty(),
+                interface.extends.as_slice(),
             ),
             Decl::TsTypeAlias(alias) => match alias.type_ann.as_ref() {
-                TsType::TsTypeLit(literal) => (&alias.id, &literal.members, false),
+                TsType::TsTypeLit(literal) => (&alias.id, &literal.members, [].as_slice()),
                 ty if intersection_members(ty).is_some() => {
                     aliases.insert(alias.id.to_id(), ty);
                     continue;
@@ -824,10 +844,29 @@ fn collect_props_definitions(
             },
             _ => continue,
         };
+        let mut parameters = parameters_from_members(parsed, members, imports, enum_values);
+        let mut inherited = false;
+        for base in bases {
+            let name = match base.expr.as_ref() {
+                Expr::Ident(ident) => react_type_export(imports, ident, None),
+                Expr::Member(member) => match (member.obj.as_ref(), &member.prop) {
+                    (Expr::Ident(ident), MemberProp::Ident(prop)) => {
+                        react_type_export(imports, ident, Some(&prop.sym))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if name.is_some_and(|name| native_react_base(name, base.type_args.as_deref())) {
+                parameters.push(inherited_parameter(parsed, base.span, "react"));
+            } else {
+                inherited = true;
+            }
+        }
         props.insert(
             id.to_id(),
             PropsDefinition {
-                parameters: parameters_from_members(parsed, members, imports, enum_values),
+                parameters,
                 inherited,
                 gaps: Vec::new(),
             },
@@ -898,8 +937,7 @@ fn parameters_from_members(
                 .as_ref()
                 .and_then(|annotation| imported_type_id(&annotation.type_ann))
                 .and_then(|id| imports.get(&id))
-                .cloned()
-                .flatten();
+                .and_then(ImportedBinding::package);
             Some(RegistryParameter {
                 name,
                 type_text,
@@ -1110,9 +1148,9 @@ fn signature_facts(
             swc_ecma_ast::TsEntityName::Ident(ident) => ident,
             swc_ecma_ast::TsEntityName::TsQualifiedName(qualified) => {
                 let package = match &qualified.left {
-                    swc_ecma_ast::TsEntityName::Ident(ident) => {
-                        imports.get(&ident.to_id()).cloned().flatten()
-                    }
+                    swc_ecma_ast::TsEntityName::Ident(ident) => imports
+                        .get(&ident.to_id())
+                        .and_then(ImportedBinding::package),
                     swc_ecma_ast::TsEntityName::TsQualifiedName(_) => None,
                 };
                 return imported_props_parameters(parameter, type_text, package);
@@ -1134,8 +1172,8 @@ fn signature_facts(
     let type_name = &ident.sym;
     let id = ident.to_id();
     let Some(definition) = props.get(&id) else {
-        if let Some(package) = imports.get(&id) {
-            return imported_props_parameters(parameter, type_text, package.clone());
+        if let Some(binding) = imports.get(&id) {
+            return imported_props_parameters(parameter, type_text, binding.package());
         }
         return (
             type_text,
@@ -1200,6 +1238,82 @@ fn flattened_intersection_members(ty: &TsType) -> impl Iterator<Item = &TsType> 
     })
 }
 
+enum ReactBase<'a> {
+    Native,
+    Imported(&'a str),
+}
+
+fn react_base_reference<'a>(imports: &'a ImportPackages, ty: &TsType) -> Option<ReactBase<'a>> {
+    let TsType::TsTypeRef(reference) = ty else {
+        return None;
+    };
+    let name = match &reference.type_name {
+        TsEntityName::Ident(ident) => react_type_export(imports, ident, None),
+        TsEntityName::TsQualifiedName(qualified) => {
+            let TsEntityName::Ident(ident) = &qualified.left else {
+                return None;
+            };
+            react_type_export(imports, ident, Some(&qualified.right.sym))
+        }
+    }?;
+    let type_params = reference.type_params.as_deref();
+    if native_react_base(name, type_params) {
+        return Some(ReactBase::Native);
+    }
+    let [arg] = type_params?.params.as_slice() else {
+        return None;
+    };
+    if name == "ComponentProps"
+        && let TsType::TsTypeQuery(query) = unparenthesized_type(arg)
+        && let TsTypeQueryExpr::TsEntityName(TsEntityName::Ident(ident)) = &query.expr_name
+        && let Some(binding) = imports.get(&ident.to_id())
+    {
+        return Some(ReactBase::Imported(&binding.source));
+    }
+    None
+}
+
+fn react_type_export<'a>(
+    imports: &'a ImportPackages,
+    ident: &Ident,
+    member: Option<&'a str>,
+) -> Option<&'a str> {
+    let binding = imports.get(&ident.to_id())?;
+    if binding.source != "react" {
+        return None;
+    }
+    match (binding.named_export.as_deref(), member) {
+        (Some(export), None) | (None, Some(export)) => Some(export),
+        _ => None,
+    }
+}
+
+fn native_react_base(name: &str, type_params: Option<&TsTypeParamInstantiation>) -> bool {
+    let Some([arg]) = type_params.map(|args| args.params.as_slice()) else {
+        return false;
+    };
+    match name {
+        "ComponentProps" | "ComponentPropsWithoutRef" | "ComponentPropsWithRef" => {
+            matches!(unparenthesized_type(arg), TsType::TsLitType(lit) if matches!(lit.lit, TsLit::Str(_)))
+        }
+        _ => name.ends_with("HTMLAttributes"),
+    }
+}
+
+fn inherited_parameter(parsed: &ParsedReactModule, span: Span, package: &str) -> RegistryParameter {
+    RegistryParameter {
+        name: "...".to_owned(),
+        type_text: parsed.source_slice_from_span(span),
+        package: Some(package.to_owned()),
+        type_kind: None,
+        allowed_values: Vec::new(),
+        description: None,
+        default: None,
+        required: None,
+        extra: Map::new(),
+    }
+}
+
 fn intersection_facts(
     parsed: &ParsedReactModule,
     ty: &TsType,
@@ -1223,18 +1337,32 @@ fn intersection_facts(
         } else if let Some(facts) = variant_facts(member, variants) {
             (facts.parameters.clone(), facts.gaps.clone())
         } else {
-            let source = parsed
-                .source_slice_from_span(member.span())
-                .unwrap_or_default();
-            gaps.push(parameter_gap(format!(
-                "props intersection member `{}` requires type resolution",
-                source.trim()
-            )));
-            continue;
+            let base = react_base_reference(imports, member);
+            if !matches!(base, Some(ReactBase::Native)) {
+                let source = parsed
+                    .source_slice_from_span(member.span())
+                    .unwrap_or_default();
+                gaps.push(parameter_gap(format!(
+                    "props intersection member `{}` requires type resolution",
+                    source.trim()
+                )));
+            }
+            let package = match base {
+                Some(ReactBase::Native) => "react",
+                Some(ReactBase::Imported(package)) => package,
+                None => continue,
+            };
+            (
+                vec![inherited_parameter(parsed, member.span(), package)],
+                Vec::new(),
+            )
         };
         gaps.extend(member_gaps);
         for fact in facts {
-            if let Some(existing) = parameters.iter_mut().find(|p| p.name == fact.name) {
+            if let Some(existing) = parameters
+                .iter_mut()
+                .find(|p| p.name == fact.name && (p.name != "..." || p.type_text == fact.type_text))
+            {
                 *existing = fact;
             } else {
                 parameters.push(fact);
