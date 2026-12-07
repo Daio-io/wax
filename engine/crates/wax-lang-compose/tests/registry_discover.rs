@@ -8,6 +8,9 @@ use wax_lang_api::{
 use wax_lang_compose::discover::discover_registry_symbols;
 use wax_lang_compose::{ComposeDiscoverError, ComposeLanguage, discover_registry_details};
 
+#[path = "support/large_clean_kotlin.rs"]
+mod large_clean_kotlin;
+
 fn fixture_parse_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/discover")
 }
@@ -1107,6 +1110,29 @@ fn compose_language_discover_resolves_repo_relative_roots() {
         .expect("discover should succeed");
 
     assert!(result.symbols().contains(&"RichButton".to_owned()));
+}
+
+#[test]
+fn discover_finds_trailing_composables_in_large_clean_source() -> io::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let src = tempdir.path().join("src");
+    fs::create_dir(&src)?;
+    fs::write(src.join("LargeClean.kt"), large_clean_kotlin::source())?;
+    let request = DiscoverRequest {
+        request_type: DiscoverRequestType::Discover,
+        api_version: WIRE_API_VERSION,
+        language_id: "compose".try_into().unwrap(),
+        repo_root: tempdir.path().to_string_lossy().into_owned(),
+        roots: vec!["src".to_owned()],
+    };
+
+    let result = ComposeLanguage::new()
+        .discover(&request)
+        .expect("discover should succeed");
+
+    assert_eq!(result.symbols(), ["TrailingButton", "TrailingScreen"]);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    Ok(())
 }
 
 #[test]
