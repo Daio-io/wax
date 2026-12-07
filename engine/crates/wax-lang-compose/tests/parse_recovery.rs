@@ -4,8 +4,37 @@ use wax_contract::{LanguageId, ScanStatus};
 use wax_lang_api::{ScanRequest, ScanRequestType, WIRE_API_VERSION};
 use wax_lang_compose::ComposeLanguage;
 
+#[path = "support/large_clean_kotlin.rs"]
+mod large_clean_kotlin;
+
 const FIXTURE_ROOT: &str = "tests/fixtures/kotlin-syntax";
 const COMMON_AFTER_CALL: &str = "PrimaryButton(onClick = {}, modifier = Modifier.padding(7.dp))";
+
+#[test]
+fn scan_preserves_trailing_usage_position_in_large_clean_source() -> std::io::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let root = tempdir.path();
+    std::fs::create_dir(root.join("src"))?;
+    std::fs::create_dir(root.join("design-system"))?;
+    std::fs::copy(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(FIXTURE_ROOT)
+            .join("design-system/registry.json"),
+        root.join("design-system/registry.json"),
+    )?;
+    let file = "src/LargeClean.kt";
+    let source = large_clean_kotlin::source();
+    std::fs::write(root.join(file), &source)?;
+
+    let facts = scan_fixture_root(root, "src", "large-clean-source");
+
+    assert_eq!(facts.status, ScanStatus::Complete);
+    assert!(facts.diagnostics.is_empty(), "{:?}", facts.diagnostics);
+    let (line, column) =
+        find_line_and_column_after(&source, "fun TrailingButton", "PrimaryButton()");
+    assert_fact(&facts, FactKind::Usage, file, "PrimaryButton", line, column);
+    Ok(())
+}
 
 #[test]
 fn known_valid_syntax_is_byte_preserving() {

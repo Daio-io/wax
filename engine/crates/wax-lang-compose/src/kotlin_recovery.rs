@@ -317,7 +317,19 @@ pub(crate) fn recover_parse_passes(
     normalized: &[u8],
     primary: &tree_sitter::Tree,
 ) -> ParseRecovery {
-    let mut unresolved_problems = crate::kotlin_ast::syntax_problems_from_tree(primary.root_node());
+    let root = primary.root_node();
+    if !root.has_error() {
+        return ParseRecovery {
+            primary_clean: vec![ByteRange {
+                start: 0,
+                end: normalized.len(),
+            }],
+            recovered: Vec::new(),
+            unresolved_problems: Vec::new(),
+        };
+    }
+
+    let mut unresolved_problems = crate::kotlin_ast::syntax_problems_from_tree(root);
     let primary_ranges = unresolved_problems
         .iter()
         .map(|problem| problem.range)
