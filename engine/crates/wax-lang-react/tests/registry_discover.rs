@@ -2976,6 +2976,167 @@ export const cast = <Record<string, string>>{ color: '#abcd' };
 }
 
 #[test]
+fn discovers_numeric_and_named_shades_with_property_evidence() -> io::Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path();
+    fs::write(root.join("package.json"), r#"{"name":"colors"}"#)?;
+    fs::write(
+        root.join("index.ts"),
+        r#"export const named = { light: '#000' };
+export const indexed = {
+  500:
+    '#123456',
+  A100: '#654321',
+  0x64: '#abc',
+  '0500': '#def',
+};
+export const duplicate = { 5e2: '#aaa', '500': '#bbb' };
+export const computed = { 500: '#aaa', [shade]: '#bbb' };
+export const fractional = { 5.5: '#aaa', 500: '#bbb' };
+"#,
+    )?;
+
+    let result = discover_registry_details(&palette_request(root, &["."])).unwrap();
+    let shades: Vec<_> = result
+        .document
+        .tokens
+        .iter()
+        .map(|token| {
+            let evidence = token
+                .details
+                .as_ref()
+                .unwrap()
+                .source_evidence
+                .as_ref()
+                .unwrap();
+            assert_eq!(token.package.as_deref(), Some("colors"));
+            assert_eq!(token.category, wax_contract::TokenCategory::Color);
+            assert_eq!(evidence.path, "index.ts");
+            (
+                token.key.as_str(),
+                token.id.as_str(),
+                token.value.as_deref().unwrap(),
+                evidence.start_line.unwrap(),
+                evidence.end_line.unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shades,
+        [
+            ("indexed.0500", "token:colors#indexed.0500", "#def", 7, 7),
+            ("indexed.100", "token:colors#indexed.100", "#abc", 6, 6),
+            ("indexed.500", "token:colors#indexed.500", "#123456", 3, 4),
+            ("indexed.A100", "token:colors#indexed.A100", "#654321", 5, 5),
+            ("named.light", "token:colors#named.light", "#000", 1, 1),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn discovers_wrapped_palette_tuples_at_their_original_indices() -> io::Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path();
+    fs::write(root.join("package.json"), r#"{"name":"colors"}"#)?;
+    fs::write(
+        root.join("index.ts"),
+        r#"export const tuple = ['#abc', '#def'] as const;
+export const sparse = ([
+  ,
+  '#123',
+  42,
+  '#456',
+] as const) satisfies readonly unknown[];
+export const spread = ['#aaa', ...tuple, '#bbb'];
+"#,
+    )?;
+
+    let result = discover_registry_details(&palette_request(root, &["."])).unwrap();
+    let shades: Vec<_> = result
+        .document
+        .tokens
+        .iter()
+        .map(|token| {
+            let evidence = token
+                .details
+                .as_ref()
+                .unwrap()
+                .source_evidence
+                .as_ref()
+                .unwrap();
+            assert_eq!(evidence.path, "index.ts");
+            assert_eq!(evidence.start_line, evidence.end_line);
+            (
+                token.id.as_str(),
+                token.value.as_deref().unwrap(),
+                evidence.start_line.unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shades,
+        [
+            ("token:colors#sparse.1", "#123", 4),
+            ("token:colors#sparse.3", "#456", 6),
+            ("token:colors#tuple.0", "#abc", 1),
+            ("token:colors#tuple.1", "#def", 1),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn unscoped_palette_discovery_preserves_legacy_bracket_keys() -> io::Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path();
+    fs::write(
+        root.join("index.ts"),
+        "export const tuple = ['#abc'] as const;\n",
+    )?;
+    let mut request = palette_request(root, &["."]);
+    request.registry = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "tokens": [{"id": "legacy-tuple", "key": "tuple[0]", "category": "color"}]
+    }))?;
+    let discovered = discover_registry_details(&request).expect("discover unscoped palette");
+    let palette_token = discovered
+        .document
+        .tokens
+        .iter()
+        .find(|token| token.id == "token:tuple.0")
+        .expect("palette token should be discovered");
+    assert_eq!(palette_token.key, "tuple.0");
+    fs::write(
+        root.join("registry.json"),
+        serde_json::to_vec(&discovered.document)?,
+    )?;
+    fs::write(
+        root.join("App.tsx"),
+        "import { tuple } from './index';\nexport const App = () => <div style={{ color: tuple[0] }} />;\n",
+    )?;
+
+    let facts = ReactLanguage::new()
+        .scan(&wax_lang_api::ScanRequest {
+            request_type: wax_lang_api::ScanRequestType::Scan,
+            api_version: WIRE_API_VERSION,
+            language_id: "react".try_into().unwrap(),
+            repo_root: root.display().to_string(),
+            snapshot_id: "unscoped-palette-legacy-key".to_owned(),
+            config: serde_json::from_value(serde_json::json!({
+                "registry": "registry.json",
+                "roots": ["."]
+            }))
+            .unwrap(),
+        })
+        .expect("discovered registry should scan despite legacy exact key");
+
+    assert_eq!(facts.counts.tokens.token_references_by_category.color, 1);
+    assert_eq!(facts.token_sites[0].token_id, "legacy-tuple");
+    Ok(())
+}
+
+#[test]
 fn duplicate_palette_observations_from_root_entries_are_deduplicated() -> io::Result<()> {
     let fixture = tempfile::tempdir()?;
     let root = fixture.path();
@@ -3014,7 +3175,7 @@ fn rediscovery_prefers_scoped_seeds_and_preserves_creator_values() -> io::Result
     for (dir, palette) in [
         (
             "a",
-            "export const blue = { shared: '#def', edited: '#def', cleared: '#def', legacy: '#def', conflict: '#def' };",
+            "export const blue = { shared: '#def', 600: '#def', cleared: '#def', legacy: '#def', conflict: '#def' };",
         ),
         (
             "b",
@@ -3037,7 +3198,7 @@ fn rediscovery_prefers_scoped_seeds_and_preserves_creator_values() -> io::Result
          "metadata":{"description":"Owner","sources":[{"kind":"declaration","path":"a/index.ts"}]},"custom":"entry",
          "details":{"status":"complete","documentation":"Keep me","custom":"detail","discovered_literal_value":"#abc"}},
         {"id":"unscoped","key":"blue.shared","category":"color","value":"#fff"},
-        {"id":"edited","key":"blue.edited","package":"a","category":"color","value":"#fff",
+        {"id":"edited","key":"blue.600","package":"a","category":"color","value":"#fff",
          "details":{"status":"complete","discovered_literal_value":"#abc"}},
         {"id":"cleared","key":"blue.cleared","package":"a","category":"color",
          "details":{"status":"complete","discovered_literal_value":"#abc"}},
@@ -3062,6 +3223,14 @@ fn rediscovery_prefers_scoped_seeds_and_preserves_creator_values() -> io::Result
     assert_eq!(details.extra["custom"], "detail");
     assert_eq!(details.extra["discovered_literal_value"], "#def");
     assert_eq!(observed.tokens[1], request.registry.tokens[1]);
+    assert!(
+        observed.tokens[2]
+            .details
+            .as_ref()
+            .unwrap()
+            .source_evidence
+            .is_some()
+    );
     for (index, value) in [(2, Some("#fff")), (3, None), (4, Some("#123"))] {
         let token = &observed.tokens[index];
         assert_eq!(token.value.as_deref(), value);
@@ -3111,13 +3280,24 @@ fn palette_rediscovery_preserves_evidence_on_damage_and_reports_clean_absence() 
     let unrelated = root.join("unrelated.ts");
     fs::write(&index, "export { blue } from './barrel';")?;
     fs::write(&barrel, "export * from './palette';")?;
-    fs::write(&palette, "export const blue = { blue9: '#abc' };")?;
+    fs::write(&palette, "export const blue = { 500: '#abc' };")?;
     fs::write(&unrelated, "export const loose = { red: '#abc' };")?;
     let mut request = palette_request(root, &["."]);
     request.registry = discover_registry_details(&request).unwrap().document;
+    let updated_palette = "export const blue = {\n  500: '#def'\n};";
+    fs::write(&palette, updated_palette)?;
+    let refreshed = discover_registry_details(&request).unwrap().document;
+    let token = &refreshed.tokens[0];
+    let details = token.details.as_ref().unwrap();
+    let evidence = details.source_evidence.as_ref().unwrap();
+    assert_eq!(token.id, request.registry.tokens[0].id);
+    assert_eq!(token.value.as_deref(), Some("#def"));
+    assert_eq!(details.extra["discovered_literal_value"], "#def");
+    assert_eq!((evidence.start_line, evidence.end_line), (Some(2), Some(2)));
+    request.registry = refreshed;
     let previous = request.registry.tokens[0].details.as_ref().unwrap();
     for (path, valid_source) in [
-        (&palette, "export const blue = { blue9: '#abc' };"),
+        (&palette, updated_palette),
         (&barrel, "export * from './palette';"),
         (&index, "export { blue } from './barrel';"),
     ] {
@@ -3128,8 +3308,8 @@ fn palette_rediscovery_preserves_evidence_on_damage_and_reports_clean_absence() 
         let details = token.details.as_ref().unwrap();
         assert_eq!(details.status, Stale, "{}", path.display());
         assert_eq!(details.source_evidence, previous.source_evidence);
-        assert_eq!(details.extra["discovered_literal_value"], "#abc");
-        assert_eq!(token.value.as_deref(), Some("#abc"));
+        assert_eq!(details.extra["discovered_literal_value"], "#def");
+        assert_eq!(token.value.as_deref(), Some("#def"));
         assert!(!result.diagnostics.is_empty());
         fs::write(path, valid_source)?;
     }

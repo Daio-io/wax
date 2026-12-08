@@ -1,10 +1,10 @@
 use std::path::{Path, PathBuf};
 
 use wax_contract::{LanguageId, ScanFacts, StyleContext, TokenCategory};
-use wax_lang_api::{ScanRequest, ScanRequestType, WIRE_API_VERSION};
+use wax_lang_api::{DiscoverRegistryRequest, ScanRequest, ScanRequestType, WIRE_API_VERSION};
 use wax_lang_react::{
     ReactConfigMode, ReactLanguage, collect_react_source_files, configured_scan_facts,
-    load_react_registry, parse_react_scan_config,
+    discover_registry_details, load_react_registry, parse_react_scan_config,
 };
 
 #[test]
@@ -401,6 +401,85 @@ export function Screen() {
             ("dark", "blueDark.blue9", 13, Some(22)),
             ("legacy", "theme[color]", 14, Some(19)),
             ("other-blue", "blue.blue9", 15, Some(6)),
+        ]
+    );
+}
+
+#[test]
+fn indexed_palette_sites_resolve_against_discovered_tokens() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::create_dir(root.join("design-system")).unwrap();
+    std::fs::write(
+        root.join("design-system/package.json"),
+        r#"{"name":"colors","exports":"./index.ts"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("design-system/index.ts"),
+        r#"export const named = { light: '#000' };
+export const indexed = { 500: '#123456', A100: '#654321' };
+export const tuple = ['#abc', '#def'] as const;
+export const sparse = [, '#123', 42, '#456'] as const;
+"#,
+    )
+    .unwrap();
+    let scan = scan_request(root, "indexed-palettes");
+    let discovered = discover_registry_details(&DiscoverRegistryRequest {
+        api_version: WIRE_API_VERSION,
+        language_id: scan.language_id.clone(),
+        repo_root: scan.repo_root.clone(),
+        roots: vec!["design-system".to_owned()],
+        registry: serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "tokens": [{"id": "legacy", "key": "legacy[500]", "category": "color"}]
+        }))
+        .unwrap(),
+    })
+    .unwrap();
+    std::fs::write(
+        root.join("design-system/registry.json"),
+        serde_json::to_vec(&discovered.document).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/Screen.tsx"),
+        r#"import { indexed as shades, named, tuple, sparse } from 'colors';
+import * as palette from 'colors/subpath';
+import { indexed } from 'other-colors';
+export function Screen() {
+  const shadow = (shades: string[]) => shades[500];
+  return <div>
+    {shades[500]}{shades['500']}{palette.indexed?.[0x1f4]}
+    {named.light}{shades.A100}{tuple[0]}{tuple['1']}{sparse[3]}
+    {shades[index]}{shades[250 * 2]}{indexed[500]}{palette['indexed.500']}
+    {shades['0500']}{shades[500.5]}{sparse[0]}{sparse[2]}
+    {legacy[500]}{legacy['500']}
+  </div>;
+}
+"#,
+    )
+    .unwrap();
+
+    let facts = ReactLanguage::new().scan(&scan).unwrap();
+
+    assert_eq!(
+        facts
+            .token_sites
+            .iter()
+            .map(|site| (site.token_id.as_str(), site.location.line))
+            .collect::<Vec<_>>(),
+        [
+            ("token:colors#indexed.500", 7),
+            ("token:colors#indexed.500", 7),
+            ("token:colors#indexed.500", 7),
+            ("token:colors#named.light", 8),
+            ("token:colors#indexed.A100", 8),
+            ("token:colors#tuple.0", 8),
+            ("token:colors#tuple.1", 8),
+            ("token:colors#sparse.3", 8),
+            ("legacy", 11),
         ]
     );
 }

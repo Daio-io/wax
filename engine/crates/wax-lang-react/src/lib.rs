@@ -36,6 +36,7 @@ mod facts;
 mod files;
 mod module_graph;
 mod palette_discovery;
+mod palette_key;
 mod public_exports;
 mod registry;
 mod registry_details;

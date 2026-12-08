@@ -1,5 +1,6 @@
 //! AST-backed exact design-token reference extraction for React.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use swc_common::{GLOBALS, Globals, Mark, Spanned};
@@ -15,6 +16,7 @@ use wax_lang_api::{RegistryTokenIndex, TokenMatch, npm_import_package_root};
 use crate::component_scope::{ComponentDefinition, parent_for_span, peel_expr};
 use crate::extract::is_path_like_import;
 use crate::module_graph::{ReactModuleGraph, module_export_name};
+use crate::palette_key::integer_segment;
 use crate::swc_parse::ParsedReactModule;
 
 /// Collects exact source-facing token references via SWC visitation.
@@ -96,7 +98,7 @@ fn scoped_imports(module: &Module, module_graph: &ReactModuleGraph) -> HashMap<I
     imports
 }
 
-fn static_reference<'a>(expr: &'a Expr, members: &mut Vec<&'a str>) -> Option<&'a Ident> {
+fn static_reference<'a>(expr: &'a Expr, members: &mut Vec<Cow<'a, str>>) -> Option<&'a Ident> {
     let member = match peel_expr(expr) {
         Expr::Ident(root) => return Some(root),
         Expr::Member(member) => member,
@@ -109,9 +111,11 @@ fn static_reference<'a>(expr: &'a Expr, members: &mut Vec<&'a str>) -> Option<&'
     let MemberExpr { obj, prop, .. } = member;
     let root = static_reference(obj, members)?;
     let name = match prop {
-        MemberProp::Ident(name) => name.sym.as_str(),
+        MemberProp::Ident(name) => Cow::Borrowed(name.sym.as_str()),
         MemberProp::Computed(computed) => match peel_expr(&computed.expr) {
-            Expr::Lit(Lit::Str(value)) => value.value.as_str()?,
+            // String keys retain their spelling, including leading zeroes.
+            Expr::Lit(Lit::Str(value)) => Cow::Borrowed(value.value.as_str()?),
+            Expr::Lit(Lit::Num(value)) => Cow::Owned(integer_segment(value.value)?),
             _ => return None,
         },
         MemberProp::PrivateName(_) => return None,
@@ -163,7 +167,7 @@ impl TokenSiteVisitor<'_> {
             return self.token_index.match_reference(source, None, None);
         };
         let local_path = std::iter::once(root.sym.as_str())
-            .chain(members.iter().copied())
+            .chain(members.iter().map(Cow::as_ref))
             .collect::<Vec<_>>()
             .join(".");
         let Some(import) = self.imports.get(&root.to_id()) else {
@@ -175,7 +179,7 @@ impl TokenSiteVisitor<'_> {
             .exported_name
             .iter()
             .map(String::as_str)
-            .chain(members)
+            .chain(members.iter().map(Cow::as_ref))
             .collect::<Vec<_>>()
             .join(".");
         let origin = (!exported_path.is_empty())
