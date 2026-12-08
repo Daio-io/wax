@@ -179,11 +179,17 @@ pub(crate) fn is_css_file(path: &Path) -> bool {
         .is_some_and(|name| name.ends_with(".css"))
 }
 
+pub(crate) fn is_declaration_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".d.ts"))
+}
+
 fn is_supported_react_source(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
-    if name.ends_with(".d.ts") {
+    if is_declaration_file(path) {
         return false;
     }
     name.ends_with(".jsx")
