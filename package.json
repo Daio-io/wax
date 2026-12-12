@@ -2,7 +2,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test:wax-scan-report": "playwright test tests/wax-scan-report-screenshot.spec.mjs --project=chromium"
+    "test:wax-scan-report": "playwright test tests/wax-scan-report-screenshot.spec.mjs --project=chromium",
+    "test:benchmark": "node --test benchmarks/agent-lookup/test/"
   },
   "devDependencies": {
     "@playwright/test": "1.65.2"
