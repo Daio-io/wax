@@ -19,9 +19,9 @@ pub(crate) struct RepresentableIndex<'tree> {
 
 impl<'tree> RepresentableIndex<'tree> {
     pub(crate) fn new(files: &'tree [DiscoverySource]) -> Self {
-        // A key with no struct still blocks a join when the name refers to another type
-        // or has multiple declarations in the module.
-        let mut declarations = BTreeMap::new();
+        // A repeated struct name remains a joinable candidate across platform branches.
+        // Other duplicate declarations stay ambiguous and block extension joins.
+        let mut declarations = BTreeMap::<(&Path, &str), Option<Node<'tree>>>::new();
         for file in files {
             let source = file.parsed.source.as_bytes();
             let root = file.parsed.tree.root_node();
@@ -43,7 +43,11 @@ impl<'tree> RepresentableIndex<'tree> {
                 let key = (file.module_root.as_path(), name);
                 declarations
                     .entry(key)
-                    .and_modify(|existing| *existing = None)
+                    .and_modify(|existing| {
+                        if kind != Some("struct") || existing.is_none() {
+                            *existing = None;
+                        }
+                    })
                     .or_insert((kind == Some("struct")).then_some(node));
             }
         }
@@ -78,17 +82,13 @@ impl<'tree> RepresentableIndex<'tree> {
                 }
                 if let Some(Some(declaration)) = declarations.get(&(module, name))
                     && has_representable_conformance(node, source, |protocol| {
-                        !declarations.contains_key(&(module, protocol))
-                            && if imports.symbol_packages.contains_key(protocol) {
-                                imports
-                                    .token_origin(protocol)
-                                    .is_some_and(|(origin, _)| origin == "SwiftUI")
-                            } else {
-                                reexports.roots.contains(module)
-                                    || imports.module_imports.iter().any(|module| {
-                                        module == "SwiftUI" || reexports.exposes_swiftui(module)
-                                    })
-                            }
+                        unqualified_swiftui_visible(
+                            protocol,
+                            &imports,
+                            &reexports,
+                            module,
+                            &declarations,
+                        )
                     })
                 {
                     structs.insert(*declaration);
@@ -115,6 +115,27 @@ impl<'tree> RepresentableIndex<'tree> {
         }
         components
     }
+}
+
+fn unqualified_swiftui_visible(
+    protocol: &str,
+    imports: &crate::swift_ast::ImportBindings,
+    reexports: &SwiftUiReexports<'_>,
+    module_root: &Path,
+    declarations: &BTreeMap<(&Path, &str), Option<Node<'_>>>,
+) -> bool {
+    !declarations.contains_key(&(module_root, protocol))
+        && if imports.symbol_packages.contains_key(protocol) {
+            imports
+                .token_origin(protocol)
+                .is_some_and(|(origin, _)| origin == "SwiftUI")
+        } else {
+            reexports.roots.contains(module_root)
+                || imports
+                    .module_imports
+                    .iter()
+                    .any(|imported| imported == "SwiftUI" || reexports.exposes_swiftui(imported))
+        }
 }
 
 struct SwiftUiReexports<'a> {

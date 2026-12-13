@@ -1490,6 +1490,65 @@ fn discovers_inline_swiftui_representable_without_view_body() -> io::Result<()> 
 }
 
 #[test]
+fn discovers_representables_declared_in_platform_branches() -> io::Result<()> {
+    let repo = tempfile::tempdir()?;
+    let module = repo.path().join("Sources/DesignSystem");
+    fs::create_dir_all(&module)?;
+    fs::write(
+        module.join("Bridge.swift"),
+        r#"import SwiftUI
+#if os(iOS)
+public struct InlineBridge: UIViewRepresentable {}
+#elseif os(macOS)
+public struct InlineBridge: NSViewRepresentable {}
+#endif
+#if os(iOS)
+public struct ExtensionBridge {}
+extension ExtensionBridge: UIViewRepresentable {}
+#elseif os(macOS)
+public struct ExtensionBridge {}
+extension ExtensionBridge: NSViewRepresentable {}
+#endif
+"#,
+    )?;
+
+    let result = discover_representable_fixture(repo.path(), &["Sources"]);
+    assert_eq!(result.symbols(), ["ExtensionBridge", "InlineBridge"]);
+    Ok(())
+}
+
+#[test]
+fn discovery_diagnostics_keep_file_order_across_parse_and_package_warnings() -> io::Result<()> {
+    let repo = tempfile::tempdir()?;
+    for (path, source) in [
+        (
+            "Sources/Alpha/Component.swift",
+            "import SwiftUI\nstruct Shared: UIViewRepresentable {}\n",
+        ),
+        (
+            "Sources/Beta/Component.swift",
+            "import SwiftUI\nstruct Shared: UIViewRepresentable {}\n",
+        ),
+        ("Sources/Zeta/Broken.swift", "func broken( {\n"),
+    ] {
+        let file = repo.path().join(path);
+        fs::create_dir_all(file.parent().unwrap())?;
+        fs::write(file, source)?;
+    }
+
+    let result = discover_representable_fixture(repo.path(), &["Sources"]);
+    assert_eq!(
+        result
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.code.as_str())
+            .collect::<Vec<_>>(),
+        ["discover_package_conflict", "parse_failed"]
+    );
+    Ok(())
+}
+
+#[test]
 fn enriches_split_platform_representable_from_the_struct_declaration() -> io::Result<()> {
     let repo = tempfile::tempdir()?;
     let module = repo.path().join("Sources/DesignSystem");

@@ -89,21 +89,54 @@ pub fn discover_registry_symbols(
 ) -> Result<DiscoverRegistryResult, SwiftDiscoverError> {
     let DiscoverySources {
         files,
-        mut diagnostics,
+        diagnostics: file_diagnostics,
         ..
     } = load_discovery_sources(roots, |file| repo_relative_path(parse_root, file))?;
     let representables = RepresentableIndex::new(&files);
     let mut components = BTreeMap::<String, Option<String>>::new();
+    let mut package_diagnostics = Vec::<(String, Diagnostic)>::new();
     for file in &files {
         for component in representables.components(file) {
+            let mut emitted = Vec::new();
             insert_discovered_symbol(
                 &mut components,
-                &mut diagnostics,
+                &mut emitted,
                 component.symbol,
                 file.module.clone(),
             );
+            package_diagnostics.extend(
+                emitted
+                    .into_iter()
+                    .map(|diagnostic| (file.path.clone(), diagnostic)),
+            );
         }
     }
+    let mut unlocated = Vec::new();
+    let mut ordered = file_diagnostics
+        .into_iter()
+        .filter_map(|diagnostic| {
+            let Some(path) = diagnostic
+                .location
+                .as_ref()
+                .map(|location| location.file.clone())
+            else {
+                unlocated.push(diagnostic);
+                return None;
+            };
+            Some((path, 0_u8, diagnostic))
+        })
+        .chain(
+            package_diagnostics
+                .into_iter()
+                .map(|(path, diagnostic)| (path, 1_u8, diagnostic)),
+        )
+        .collect::<Vec<_>>();
+    ordered.sort_by(|left, right| (&left.0, left.1).cmp(&(&right.0, right.1)));
+    let mut diagnostics = ordered
+        .into_iter()
+        .map(|(_, _, diagnostic)| diagnostic)
+        .collect::<Vec<_>>();
+    diagnostics.extend(unlocated);
 
     Ok(DiscoverRegistryResult {
         components: components
