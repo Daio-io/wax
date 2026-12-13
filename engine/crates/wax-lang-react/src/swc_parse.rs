@@ -18,6 +18,7 @@ use wax_contract::{Diagnostic, DiagnosticSeverity, SourceLocation};
 use wax_lang_api::normalize_repo_relative_path;
 
 use crate::diagnostics::PARSE_FAILED;
+use crate::files::is_declaration_file;
 
 /// Parse output for one React source file.
 #[derive(Debug)]
@@ -128,6 +129,7 @@ impl std::error::Error for ReactParseError {
 /// Parses one repo-relative React source file with SWC.
 ///
 /// Supported extensions are `.js`, `.jsx`, `.ts`, and `.tsx`.
+/// TypeScript declaration files (`.d.ts`) are parsed in ambient mode.
 /// Parse failures are returned as [`ReactParseOutcome::Failed`] diagnostics so
 /// callers can continue scanning remaining files.
 ///
@@ -203,6 +205,7 @@ fn syntax_for_path(path: &Path) -> Syntax {
         "ts" => Syntax::Typescript(TsSyntax {
             tsx: false,
             decorators: true,
+            dts: is_declaration_file(path),
             ..Default::default()
         }),
         "tsx" => Syntax::Typescript(TsSyntax {

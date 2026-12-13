@@ -969,6 +969,62 @@ export function Button({ variant, size }: { variant: Variant; size: Size }) {
 }
 
 #[test]
+fn discover_registry_details_accepts_ambient_consts_only_in_declaration_files() -> io::Result<()> {
+    let repo = tempfile::tempdir()?;
+    let src = repo.path().join("src");
+    fs::create_dir(&src)?;
+    fs::write(
+        src.join("Button.tsx"),
+        r#"import type { Variant } from './variants';
+export function Button({ variant }: { variant: Variant }) {
+  return <button data-variant={variant} />;
+}"#,
+    )?;
+    fs::write(
+        src.join("variants.d.ts"),
+        "export type Variant = 'primary' | 'secondary';\n\
+         export const defaultVariant: Variant;",
+    )?;
+    fs::write(src.join("broken.d.ts"), "export const broken: ;")?;
+    fs::write(src.join("implementation.ts"), "export const value: number;")?;
+
+    let result = discover_registry_details(&DiscoverRegistryRequest {
+        api_version: WIRE_API_VERSION,
+        language_id: "react".try_into().unwrap(),
+        repo_root: repo.path().to_string_lossy().into_owned(),
+        roots: vec!["src".to_owned()],
+        registry: serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "components": [{"id": "button", "symbol": "Button"}]
+        }))
+        .unwrap(),
+    })
+    .expect("discover button");
+
+    let parse_failure_paths: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "parse_failed")
+        .map(|diagnostic| diagnostic.location.as_ref().unwrap().file.as_str())
+        .collect();
+    assert_eq!(
+        parse_failure_paths,
+        ["src/broken.d.ts", "src/implementation.ts"]
+    );
+
+    let signature = result.document.components[0]
+        .details
+        .as_ref()
+        .and_then(|details| details.signature.as_ref())
+        .expect("button signature");
+    assert_eq!(
+        signature.parameters[0].allowed_values,
+        ["primary", "secondary"]
+    );
+    Ok(())
+}
+
+#[test]
 fn discover_registry_details_ignores_damaged_relative_enum_targets() -> io::Result<()> {
     let details = discover_button_with_sources(
         r#"import type { Variant } from './types';

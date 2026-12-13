@@ -21,6 +21,7 @@ use crate::component_detect::{
     module_export_name, simple_binding_ident,
 };
 use crate::extract::is_path_like_import;
+use crate::files::is_declaration_file;
 use crate::public_exports::{PackageManifest, package_for_file, public_bindings};
 use crate::swc_parse::{ParsedReactModule, ReactParseOutcome, parse_react_source_file};
 
@@ -297,17 +298,11 @@ fn is_ignored_discovery_dir(path: &Path) -> bool {
     })
 }
 
-pub(crate) fn is_declaration_file(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.ends_with(".d.ts"))
-}
-
 fn is_supported_react_source(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
-    if name.ends_with(".d.ts")
+    if is_declaration_file(path)
         || name.ends_with(".stories.js")
         || name.ends_with(".stories.jsx")
         || name.ends_with(".stories.ts")
