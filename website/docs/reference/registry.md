@@ -39,6 +39,30 @@ Known token categories are `color`, `spacing`, `typography`, `radius`,
 `elevation`, `aspect_ratio`, and `unknown`. Registries also accept `ratio`
 and `aspect-ratio` as input spellings for `aspect_ratio`.
 
+### React default imports
+
+Use the optional component field `react_default_imports` when a package
+publishes the component as a default export at a documented subpath.
+
+```json
+{
+  "schema_version": 1,
+  "components": [
+    {
+      "id": "ds.button",
+      "symbol": "Button",
+      "package": "@mui/material",
+      "react_default_imports": ["@mui/material/Button"]
+    }
+  ]
+}
+```
+
+Both `import SaveButton from '@mui/material/Button'` and
+`import { Button } from '@mui/material'` resolve to the same component.
+Each subpath must be a literal specifier under the component's `package` and
+may appear only once per registry. Local module resolution takes precedence.
+
 ### Swift module exports
 
 A publisher can add the optional root field `swift_module_exports` to a Swift

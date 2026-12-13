@@ -359,7 +359,8 @@ pub fn build_react_module_graph(
                         continue;
                     }
                     let source = import_decl.src.value.to_string_lossy().to_string();
-                    if registry.token_index.has_scoped_tokens()
+                    if (registry.token_index.has_scoped_tokens()
+                        || registry.default_imports.contains_key(&source))
                         && config
                             .aliases
                             .keys()
@@ -876,7 +877,7 @@ impl<'a> ModuleResolver<'a> {
     }
 }
 
-fn configured_package_for_specifier<'a, 'b>(
+pub(crate) fn configured_package_for_specifier<'a, 'b>(
     specifier: &'a str,
     packages: &'b BTreeMap<String, PackageConfig>,
 ) -> Option<(&'b PackageConfig, &'a str)> {
@@ -1534,6 +1535,7 @@ mod tests {
             .map(|symbol| serde_json::json!({"symbol": symbol}))
             .collect();
         ReactRegistryIndex {
+            default_imports: Default::default(),
             css_tokens: Default::default(),
             components: wax_lang_api::RegistryComponentIndex::from_json(
                 &serde_json::json!({"components": components}),

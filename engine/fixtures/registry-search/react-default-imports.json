@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "components": [
+    {
+      "id": "ds.button",
+      "symbol": "Button",
+      "package": "@mui/material",
+      "react_default_imports": ["@mui/material/Button"]
+    },
+    {
+      "id": "ds.control",
+      "symbol": "Control",
+      "package": "ui-kit",
+      "react_default_imports": ["ui-kit/controls/Control.js"]
+    }
+  ]
+}

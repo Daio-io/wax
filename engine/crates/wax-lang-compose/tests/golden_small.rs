@@ -702,3 +702,38 @@ fun Card() {
         ]
     );
 }
+
+#[test]
+fn react_default_import_metadata_preserves_compose_alias_resolution() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let mut registry: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../fixtures/registry-search/react-default-imports.json"
+    ))
+    .unwrap();
+    registry["components"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "id": "ds.primary", "symbol": "PrimaryButton", "aliases": ["PrimaryBtn"]
+        }));
+    std::fs::create_dir(root.join("design-system")).unwrap();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("design-system/registry.json"),
+        registry.to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/Screen.kt"),
+        "import androidx.compose.runtime.Composable\n@Composable\nfun Screen() { PrimaryBtn() }",
+    )
+    .unwrap();
+
+    let facts = scan_fixture(root, "src", "react-metadata-compatibility");
+    assert!(facts.usage_sites.iter().any(|site| {
+        site.symbol == "PrimaryBtn"
+            && site.match_status == MatchStatus::Resolved
+            && site.registry_symbol.as_deref() == Some("PrimaryButton")
+    }));
+}

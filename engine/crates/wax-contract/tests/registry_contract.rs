@@ -750,3 +750,92 @@ fn swift_module_exports_require_complete_named_evidence() {
         assert!(registry_from_json(&input.to_string()).is_err(), "{input}");
     }
 }
+
+#[test]
+fn react_default_imports_require_exact_npm_subpath_strings() {
+    let schema = registry_schema();
+    let mut registry = serde_json::json!({
+        "schema_version": 1,
+        "components": [{"id": "ds.button", "symbol": "Button", "package": "@mui/material"}]
+    });
+    for specifier in [
+        "@mui/material",
+        "@mui/material/",
+        "@mui/material/*",
+        "@mui/material/${name}",
+        "@mui/material/../Button",
+        "@mui/material//Button",
+        "@mui/material/Button?raw",
+        "@mui/material/Button#default",
+        "@mui/material/%42utton",
+        "@mui/material/Button\\index",
+        "@mui/material/Button\n",
+        "./Button",
+        "/Button",
+        "@MUI/material/Button",
+        "https://example.com/Button",
+    ] {
+        registry["components"][0]["react_default_imports"] = serde_json::json!([specifier]);
+        let error = registry_from_json(&registry.to_string()).unwrap_err();
+        assert!(
+            matches!(error, RegistryError::ContractViolation { ref field, .. }
+            if field == "components[0].react_default_imports[0]"),
+            "{error}"
+        );
+        assert_schema_invalid(&schema, &registry);
+    }
+    for invalid_shape in [
+        serde_json::Value::Null,
+        serde_json::json!("pkg/Button"),
+        serde_json::json!([17]),
+    ] {
+        registry["components"][0]["react_default_imports"] = invalid_shape;
+        let error = registry_from_json(&registry.to_string()).unwrap_err();
+        assert!(
+            error.to_string().contains("react_default_imports"),
+            "{error}"
+        );
+        assert_schema_invalid(&schema, &registry);
+    }
+}
+
+#[test]
+fn react_default_imports_have_one_package_qualified_owner() {
+    let registry = fixture("react-default-imports.json");
+    let valid: serde_json::Value = serde_json::from_str(&registry).unwrap();
+    let document = registry_from_json(&registry).unwrap();
+    assert_eq!(serde_json::to_value(document).unwrap(), valid);
+    let schema = registry_schema();
+    assert_schema_valid(&schema, &valid);
+
+    let mut unqualified = valid.clone();
+    unqualified["components"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("package");
+    assert_schema_invalid(&schema, &unqualified);
+    let mut wrong_package = valid.clone();
+    wrong_package["components"][0]["package"] = serde_json::json!("@mui/other");
+    let mut repeated = valid.clone();
+    repeated["components"][0]["react_default_imports"] =
+        serde_json::json!(["@mui/material/Button", "@mui/material/Button"]);
+    assert_schema_invalid(&schema, &repeated);
+    let mut conflicting = valid;
+    conflicting["components"][1]["package"] = serde_json::json!("@mui/material");
+    conflicting["components"][1]["react_default_imports"] =
+        serde_json::json!(["@mui/material/Button"]);
+
+    for (registry, index, binding, reason) in [
+        (wrong_package, 0, 0, "package"),
+        (unqualified, 0, 0, "package"),
+        (repeated, 0, 1, "duplicate"),
+        (conflicting, 1, 0, "duplicate"),
+    ] {
+        let error = registry_from_json(&registry.to_string()).unwrap_err();
+        assert!(
+            matches!(error, RegistryError::ContractViolation { field, message }
+            if field == format!("components[{index}].react_default_imports[{binding}]")
+                && message.contains(reason))
+        );
+    }
+}

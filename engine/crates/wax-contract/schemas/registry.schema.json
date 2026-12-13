@@ -319,6 +319,11 @@
       "type": "object",
       "additionalProperties": true,
       "required": ["id", "symbol"],
+      "if": {
+        "required": ["react_default_imports"],
+        "properties": { "react_default_imports": { "minItems": 1 } }
+      },
+      "then": { "required": ["package"] },
       "properties": {
         "id": {
           "type": "string",
@@ -331,6 +336,15 @@
         "package": {
           "type": "string",
           "minLength": 1
+        },
+        "react_default_imports": {
+          "description": "Exact npm subpaths whose React default export is this component.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^(?:@[a-z0-9~-][a-z0-9._~-]*/)?[a-z0-9~-][a-z0-9._~-]*(?:/(?!\\.{1,2}(?:/|$))[A-Za-z0-9._~-]+)+(?![\\s\\S])"
+          }
         },
         "aliases": {
           "type": "array",

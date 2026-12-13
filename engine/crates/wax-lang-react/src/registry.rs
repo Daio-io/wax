@@ -5,7 +5,9 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use wax_contract::{DesignSystemToken, css_custom_property_from_key};
+use wax_contract::{
+    DesignSystemToken, RegistryComponent, css_custom_property_from_key, react_default_import_owners,
+};
 use wax_lang_api::{
     RegistryComponentIndex, RegistryTokenIndex, TokenMatch, registry_token_index,
     scan_registry_components,
@@ -22,6 +24,7 @@ pub struct ReactRegistryIndex {
     pub design_system_tokens: Vec<DesignSystemToken>,
     /// Exact key/alias lookup index for token references.
     pub token_index: RegistryTokenIndex,
+    pub(crate) default_imports: BTreeMap<String, String>,
     pub(crate) css_tokens: BTreeMap<String, TokenMatch>,
 }
 
@@ -35,7 +38,7 @@ pub enum RegistryErrorKind {
 }
 
 /// Errors while loading the React registry.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct RegistryError {
     kind: RegistryErrorKind,
     reason: String,
@@ -53,6 +56,15 @@ impl RegistryError {
         Self {
             kind: RegistryErrorKind::Invalid,
             reason: reason.into(),
+        }
+    }
+
+    fn contract(error: wax_contract::RegistryError) -> Self {
+        match error {
+            wax_contract::RegistryError::ContractViolation { field, message } => {
+                Self::invalid(format!("invalid registry contract at {field}: {message}"))
+            }
+            other => Self::invalid(other.to_string()),
         }
     }
 
@@ -97,6 +109,7 @@ pub fn load_react_registry(path: &Path) -> Result<ReactRegistryIndex, RegistryEr
         registry_token_index(&value).map_err(|err| RegistryError::invalid(err.to_string()))?;
     let components = scan_registry_components(&value, !token_index.tokens.is_empty())
         .map_err(|err| RegistryError::invalid(err.to_string()))?;
+    let default_imports = index_default_imports(components)?;
     let components = RegistryComponentIndex::from_components(components)
         .map_err(|err| RegistryError::invalid(err.to_string()))?;
     let css_tokens = token_index
@@ -110,10 +123,30 @@ pub fn load_react_registry(path: &Path) -> Result<ReactRegistryIndex, RegistryEr
         .collect();
     Ok(ReactRegistryIndex {
         css_tokens,
+        default_imports,
         components,
         design_system_tokens: token_index.tokens.clone(),
         token_index,
     })
+}
+
+fn index_default_imports(
+    components: &[serde_json::Value],
+) -> Result<BTreeMap<String, String>, RegistryError> {
+    let typed_components: Vec<RegistryComponent> = components
+        .iter()
+        .enumerate()
+        .map(|(index, component)| {
+            serde_json::from_value(component.clone())
+                .map_err(|error| RegistryError::invalid(format!("components[{index}].{error}")))
+        })
+        .collect::<Result<_, _>>()?;
+    let owners = react_default_import_owners(&typed_components).map_err(RegistryError::contract)?;
+    // The component index validates each symbol before scan extraction.
+    Ok(owners
+        .into_iter()
+        .map(|(specifier, index)| (specifier.to_owned(), typed_components[index].symbol.clone()))
+        .collect())
 }
 
 fn registry_read_error(path: &Path, err: io::Error) -> RegistryError {
@@ -260,7 +293,10 @@ mod tests {
 
         let err = load_react_registry(fixture.path()).expect_err("non-string symbol should fail");
         assert_eq!(err.kind(), RegistryErrorKind::Invalid);
-        assert!(err.reason().contains("missing symbol"));
+        assert!(
+            err.reason()
+                .contains("invalid type: integer `42`, expected a string")
+        );
     }
 
     #[test]
