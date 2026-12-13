@@ -177,6 +177,10 @@ impl<'a> LocalValues<'a> {
         locals
     }
 
+    pub(crate) fn is_written(&self, id: &Id) -> bool {
+        self.writes.contains(id)
+    }
+
     pub(crate) fn get(&self, id: &Id) -> Option<LocalValue<'a>> {
         if self.writes.contains(id) {
             return None;
@@ -264,7 +268,7 @@ impl Visit for BindingWrites<'_> {
 }
 
 impl<'a> LocalValue<'a> {
-    pub(crate) fn factory_return(self) -> Option<(&'a BlockStmt, &'a Expr)> {
+    pub(crate) fn factory_return(self) -> Option<(Option<&'a BlockStmt>, &'a Expr)> {
         let block = match self {
             Self::Function(function) if !function.is_async && !function.is_generator => {
                 function.body.as_ref()?
@@ -275,7 +279,10 @@ impl<'a> LocalValue<'a> {
                 {
                     function.function.body.as_ref()?
                 }
-                Expr::Arrow(arrow) if !arrow.is_async => arrow.body.as_block_stmt()?,
+                Expr::Arrow(arrow) if !arrow.is_async => match arrow.body.as_ref() {
+                    BlockStmtOrExpr::BlockStmt(block) => block,
+                    BlockStmtOrExpr::Expr(expr) => return Some((None, expr)),
+                },
                 _ => return None,
             },
             _ => return None,
@@ -284,14 +291,28 @@ impl<'a> LocalValue<'a> {
             return None;
         }
         block.stmts.iter().find_map(|stmt| match stmt {
-            Stmt::Return(return_stmt) => Some((block, return_stmt.arg.as_deref()?)),
+            Stmt::Return(return_stmt) => Some((Some(block), return_stmt.arg.as_deref()?)),
             _ => None,
         })
     }
 
+    pub(crate) fn parameter_position(self, id: &Id) -> Option<usize> {
+        let matches = |pat: &Pat| matches!(pat, Pat::Ident(binding) if binding.id.to_id() == *id);
+        let function = match self {
+            Self::Function(function) => function,
+            Self::Constant(expr) => match expr.unwrap_parens() {
+                Expr::Fn(function) => &function.function,
+                Expr::Arrow(arrow) => return arrow.params.iter().position(matches),
+                _ => return None,
+            },
+            Self::Class(_) => return None,
+        };
+        function.params.iter().position(|param| matches(&param.pat))
+    }
+
     pub(crate) fn initialized_before(
         self,
-        block: &BlockStmt,
+        block: Option<&BlockStmt>,
         returned: &Expr,
         call: &CallExpr,
     ) -> bool {
@@ -300,7 +321,7 @@ impl<'a> LocalValue<'a> {
             Self::Class(class) => class.span,
             Self::Constant(expr) => expr.span(),
         };
-        let use_span = if block.span.contains(span) {
+        let use_span = if block.is_some_and(|block| block.span.contains(span)) {
             returned.span()
         } else {
             call.span

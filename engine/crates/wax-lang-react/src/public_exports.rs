@@ -8,18 +8,20 @@ use std::rc::Rc;
 use serde_json::Value;
 use swc_common::{Span, Spanned};
 use swc_ecma_ast::{
-    DefaultDecl, ExportSpecifier, Expr, ImportSpecifier, ModuleDecl, ModuleItem, Stmt,
+    Decl, DefaultDecl, ExportSpecifier, Expr, ImportSpecifier, ModuleDecl, ModuleItem, Stmt,
 };
 use wax_contract::{Diagnostic, DiagnosticSeverity};
 
 use crate::component_detect::{class_returns_jsx, is_pascal_case, module_export_name};
 
 use crate::discover::{
-    DamagedReactSources, ParsedReactSourceFile, default_expression_component,
+    DamagedReactSources, ParsedReactSourceFile, ReactWrapperCallees, default_expression_component,
     local_component_bindings, react_wrapper_callees,
 };
+use crate::files::is_declaration_file;
 use crate::module_graph::{
-    declared_names, normalize_relative_path, resolve_path_with_extensions_and_index,
+    declared_names, normalize_relative_path, resolve_path_candidates,
+    resolve_path_with_extensions_and_index,
 };
 use crate::swc_parse::ParsedReactModule;
 
@@ -74,7 +76,7 @@ fn entry_modules<'a>(
                 .iter()
                 .map(|(path, package)| (Path::new(path), package.as_deref())),
         );
-    for (path, package) in sources {
+    for (path, package) in sources.filter(|(path, _)| !is_declaration_file(path)) {
         partitions
             .entry(package.map(|package| &package.directory))
             .or_default()
@@ -113,16 +115,19 @@ fn entry_modules<'a>(
     entries
 }
 
-fn package_entry(package: &PackageManifest, files: &BTreeSet<PathBuf>) -> Option<PathBuf> {
-    let exports = package.json.get("exports").and_then(|exports| {
+fn root_export(package: &PackageManifest) -> Option<&Value> {
+    package.json.get("exports").and_then(|exports| {
         exports.get(".").or_else(|| {
             exports
                 .as_object()
                 .is_none_or(|object| object.keys().all(|key| !key.starts_with('.')))
                 .then_some(exports)
         })
-    });
-    exports
+    })
+}
+
+fn package_entry(package: &PackageManifest, files: &BTreeSet<PathBuf>) -> Option<PathBuf> {
+    root_export(package)
         .into_iter()
         .chain(
             ["source", "module", "main"]
@@ -145,12 +150,62 @@ fn entry_target(target: &Value, directory: &Path, files: &BTreeSet<PathBuf>) -> 
             .into_iter()
             .filter_map(|key| conditions.get(key))
             .chain(conditions.iter().filter_map(|(key, value)| {
-                (!matches!(key.as_str(), "source" | "import" | "default" | "require"))
-                    .then_some(value)
+                (!matches!(
+                    key.as_str(),
+                    "source" | "import" | "default" | "require" | "types"
+                ))
+                .then_some(value)
             }))
             .find_map(|target| entry_target(target, directory, files)),
         _ => None,
     }
+}
+
+fn export_types_target<'a>(
+    target: &'a Value,
+    path: &Path,
+    package: &PackageManifest,
+    runtime_files: &BTreeSet<PathBuf>,
+) -> Option<&'a Value> {
+    match target {
+        Value::Object(conditions) => conditions.get("types").or_else(|| {
+            conditions
+                .values()
+                .find(|target| {
+                    entry_target(target, &package.directory, runtime_files).as_deref() == Some(path)
+                })
+                .and_then(|target| export_types_target(target, path, package, runtime_files))
+        }),
+        Value::Array(targets) => targets
+            .iter()
+            .find(|target| {
+                entry_target(target, &package.directory, runtime_files).as_deref() == Some(path)
+            })
+            .and_then(|target| export_types_target(target, path, package, runtime_files)),
+        _ => None,
+    }
+}
+
+fn package_types_entry(
+    file: &ParsedReactSourceFile,
+    runtime_files: &BTreeSet<PathBuf>,
+    declaration_files: &BTreeSet<PathBuf>,
+) -> Option<PathBuf> {
+    let package = file.package.as_deref()?;
+    let path = &file.parsed.file;
+    let resolve = |target: &Value| entry_target(target, &package.directory, declaration_files);
+    root_export(package)
+        .filter(|target| {
+            entry_target(target, &package.directory, runtime_files).as_ref() == Some(path)
+        })
+        .and_then(|target| export_types_target(target, path, package, runtime_files))
+        .and_then(resolve)
+        .or_else(|| {
+            ["types", "typings"]
+                .into_iter()
+                .filter_map(|key| package.json.get(key))
+                .find_map(resolve)
+        })
 }
 
 pub(crate) struct PublicBinding<'a> {
@@ -159,6 +214,7 @@ pub(crate) struct PublicBinding<'a> {
     pub package: Option<&'a str>,
     pub declaration_path: &'a Path,
     pub declaration_name: String,
+    pub type_declaration: Option<(&'a Path, String)>,
 }
 
 enum Target {
@@ -179,8 +235,13 @@ impl Edge {
         span: Span,
         files: &BTreeSet<PathBuf>,
     ) -> Self {
-        let path = relative_module_path(&record.parsed.file, &source)
-            .and_then(|path| resolve_discovery_path(&path, files));
+        let path = relative_module_path(&record.parsed.file, &source).and_then(|path| {
+            if is_declaration_file(&record.parsed.file) {
+                resolve_declaration_path(&path, files)
+            } else {
+                resolve_discovery_path(&path, files)
+            }
+        });
         Self { source, span, path }
     }
 }
@@ -196,6 +257,7 @@ enum Origin<'files, 'graph> {
 
 struct ModuleExports<'a> {
     parsed: &'a ParsedReactModule,
+    package_directory: Option<&'a Path>,
     locals: BTreeSet<String>,
     components: BTreeSet<String>,
     default_name: Option<String>,
@@ -205,22 +267,41 @@ struct ModuleExports<'a> {
 }
 
 impl<'a> ModuleExports<'a> {
-    fn new(file: &'a ParsedReactSourceFile, files: &BTreeSet<PathBuf>) -> Self {
+    fn new(
+        file: &'a ParsedReactSourceFile,
+        files: &BTreeSet<PathBuf>,
+        sources: &DiscoverySources<'a>,
+    ) -> Self {
         let items = &file.parsed.module.body;
-        let wrappers = react_wrapper_callees(items);
+        let wrappers = sources.callees(file);
+        let ambient = is_declaration_file(&file.parsed.file);
         let mut record = Self {
             parsed: &file.parsed,
+            package_directory: package_directory(file),
             locals: BTreeSet::new(),
-            components: local_component_bindings(items, &wrappers),
+            components: local_component_bindings(items, &wrappers, ambient),
             default_name: None,
             imports: BTreeMap::new(),
             exports: BTreeMap::new(),
             stars: Vec::new(),
         };
+        let has_value = |decl: &Decl| {
+            ambient
+                || match decl {
+                    Decl::Fn(function) => !function.declare && function.function.body.is_some(),
+                    Decl::Class(class) => !class.declare,
+                    Decl::Var(var) => !var.declare,
+                    _ => false,
+                }
+        };
         for item in items {
             match item {
-                ModuleItem::Stmt(Stmt::Decl(decl)) => record.locals.extend(declared_names(decl)),
-                ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => {
+                ModuleItem::Stmt(Stmt::Decl(decl)) if has_value(decl) => {
+                    record.locals.extend(declared_names(decl));
+                }
+                ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export))
+                    if has_value(&export.decl) =>
+                {
                     for name in declared_names(&export.decl) {
                         record.locals.insert(name.clone());
                         record.exports.insert(name.clone(), Target::Local(name));
@@ -228,14 +309,18 @@ impl<'a> ModuleExports<'a> {
                 }
                 ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultDecl(export)) => {
                     let (ident, component) = match &export.decl {
-                        DefaultDecl::Fn(function) => (
-                            &function.ident,
-                            wrappers.returns_component_element(&function.function),
-                        ),
+                        DefaultDecl::Fn(function)
+                            if ambient || function.function.body.is_some() =>
+                        {
+                            (
+                                &function.ident,
+                                wrappers.returns_component_element(&function.function),
+                            )
+                        }
                         DefaultDecl::Class(class) => {
                             (&class.ident, class_returns_jsx(&class.class))
                         }
-                        DefaultDecl::TsInterfaceDecl(_) => continue,
+                        _ => continue,
                     };
                     let name = ident
                         .as_ref()
@@ -365,6 +450,87 @@ impl PublicExports<'_> {
     }
 }
 
+pub(crate) struct DiscoverySources<'a> {
+    by_path: BTreeMap<&'a Path, &'a ParsedReactSourceFile>,
+    known_files: BTreeSet<PathBuf>,
+}
+
+impl<'a> DiscoverySources<'a> {
+    pub(crate) fn new(files: &'a [ParsedReactSourceFile], damaged: &DamagedReactSources) -> Self {
+        Self {
+            by_path: files
+                .iter()
+                .map(|file| (file.parsed.file.as_path(), file))
+                .collect(),
+            known_files: files
+                .iter()
+                .map(|file| file.parsed.file.clone())
+                .chain(damaged.keys().map(PathBuf::from))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn callees(&self, file: &'a ParsedReactSourceFile) -> ReactWrapperCallees<'a> {
+        let items = &file.parsed.module.body;
+        let mut wrappers = react_wrapper_callees(items);
+        for item in items {
+            let ModuleItem::ModuleDecl(ModuleDecl::Import(import)) = item else {
+                continue;
+            };
+            let Some(path) =
+                relative_module_path(&file.parsed.file, &import.src.value.to_string_lossy())
+                    .and_then(|path| {
+                        resolve_declaration_path(&path, &self.known_files)
+                            .or_else(|| resolve_discovery_path(&path, &self.known_files))
+                    })
+            else {
+                continue;
+            };
+            let Some(target) = self
+                .by_path
+                .get(path.as_path())
+                .filter(|target| package_directory(target) == package_directory(file))
+            else {
+                continue;
+            };
+            for specifier in &import.specifiers {
+                let ImportSpecifier::Named(named) = specifier else {
+                    continue;
+                };
+                let name = named
+                    .imported
+                    .as_ref()
+                    .map_or_else(|| named.local.sym.to_string(), module_export_name);
+                if exported_component_interface(target, &name) {
+                    wrappers.add_imported_component(named.local.to_id());
+                }
+            }
+        }
+        wrappers
+    }
+}
+
+fn package_directory(file: &ParsedReactSourceFile) -> Option<&Path> {
+    file.package
+        .as_deref()
+        .map(|package| package.directory.as_path())
+}
+
+fn exported_component_interface(file: &ParsedReactSourceFile, name: &str) -> bool {
+    let items = &file.parsed.module.body;
+    items.iter().any(|item| {
+        let ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) = item else {
+            return false;
+        };
+        let ident = match &export.decl {
+            Decl::TsInterface(interface) => &interface.id,
+            Decl::TsTypeAlias(alias) => &alias.id,
+            _ => return false,
+        };
+        ident.sym == name && react_wrapper_callees(items).is_component_interface(&export.decl)
+    })
+}
+
 pub(crate) fn public_bindings<'a>(
     repo_root: &Path,
     roots: &[PathBuf],
@@ -372,34 +538,93 @@ pub(crate) fn public_bindings<'a>(
     damaged_paths: &'a DamagedReactSources,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> PublicExports<'a> {
-    let known_files = files
+    let sources = DiscoverySources::new(files, damaged_paths);
+    let (declaration_files, runtime_files): (BTreeSet<_>, BTreeSet<_>) = sources
+        .known_files
         .iter()
-        .map(|file| file.parsed.file.clone())
-        .chain(damaged_paths.keys().map(PathBuf::from))
-        .collect();
-    let modules = files
+        .cloned()
+        .partition(|path| is_declaration_file(path));
+    let ambient_modules = files
         .iter()
+        .filter(|file| is_declaration_file(&file.parsed.file))
         .map(|file| {
             (
                 file.parsed.file.as_path(),
-                ModuleExports::new(file, &known_files),
+                ModuleExports::new(file, &declaration_files, &sources),
             )
         })
         .collect();
-    let mut traversal = ExportTraversal {
-        modules: &modules,
-        diagnostics: BTreeMap::new(),
-        bindings: Vec::new(),
-        active_namespaces: BTreeSet::new(),
-        resolved: BTreeMap::new(),
-        blocked: false,
-        damaged_prefixes: BTreeSet::new(),
-    };
-    for (path, (package, authoritative)) in entry_modules(repo_root, roots, files, damaged_paths) {
+    let modules = files
+        .iter()
+        .filter(|file| !is_declaration_file(&file.parsed.file))
+        .map(|file| {
+            (
+                file.parsed.file.as_path(),
+                ModuleExports::new(file, &runtime_files, &sources),
+            )
+        })
+        .collect();
+
+    let entries = entry_modules(repo_root, roots, files, damaged_paths);
+    let mut traversal = ExportTraversal::new(&modules);
+    for (&path, &(package, authoritative)) in &entries {
         if modules.contains_key(path) {
             traversal.expand_namespace(path, "", package);
         } else if authoritative {
             traversal.damaged_prefixes.insert((package, String::new()));
+        }
+    }
+
+    // Follow the declaration graph only for export bindings reached by the runtime walk.
+    let mut ambient = ExportTraversal::new(&ambient_modules);
+    let mut paired = BTreeMap::new();
+    let mut type_declarations = BTreeMap::new();
+    for (&(path, export), &origin) in &traversal.resolved {
+        let Origin::Declaration { module, name } = origin else {
+            continue;
+        };
+        let file = sources.by_path[path];
+        let candidates = paired.entry(path).or_insert_with(|| {
+            let mapped = entries
+                .get(path)
+                .filter(|(_, authoritative)| *authoritative)
+                .and_then(|_| package_types_entry(file, &runtime_files, &declaration_files));
+            mapped
+                .into_iter()
+                .chain(std::iter::once(path.with_extension("d.ts")))
+                .filter_map(|target| {
+                    let (&path, &declaration) = sources.by_path.get_key_value(target.as_path())?;
+                    (ambient_modules.contains_key(path)
+                        && package_directory(declaration) == package_directory(file))
+                    .then_some(path)
+                })
+                .collect::<Vec<_>>()
+        });
+        for &candidate in candidates.iter() {
+            if let Ok(Some(Origin::Declaration {
+                module: declaration,
+                name: local,
+            })) = ambient.resolve_export(candidate, export, &mut BTreeSet::new())
+                && ambient_modules[declaration].components.contains(local)
+                && package_directory(sources.by_path[declaration]) == package_directory(file)
+                && package_directory(sources.by_path[module]) == package_directory(file)
+            {
+                type_declarations
+                    .entry((module, name))
+                    .or_insert((declaration, local));
+                break;
+            }
+        }
+    }
+    for binding in &mut traversal.bindings {
+        let key = (binding.declaration_path, binding.declaration_name.as_str());
+        binding.type_declaration = type_declarations
+            .get(&key)
+            .map(|&(path, name)| (path, name.to_owned()));
+        if binding.type_declaration.is_none()
+            && !modules[binding.declaration_path].components.contains(key.1)
+        {
+            binding.component_symbol = None;
         }
     }
     diagnostics.extend(traversal.diagnostics.into_values());
@@ -426,6 +651,18 @@ struct AmbiguousExport<'a> {
 }
 
 impl<'graph, 'files> ExportTraversal<'graph, 'files> {
+    fn new(modules: &'graph BTreeMap<&'files Path, ModuleExports<'files>>) -> Self {
+        Self {
+            modules,
+            diagnostics: BTreeMap::new(),
+            bindings: Vec::new(),
+            active_namespaces: BTreeSet::new(),
+            resolved: BTreeMap::new(),
+            blocked: false,
+            damaged_prefixes: BTreeSet::new(),
+        }
+    }
+
     fn expand_namespace(
         &mut self,
         module: &'files Path,
@@ -465,9 +702,8 @@ impl<'graph, 'files> ExportTraversal<'graph, 'files> {
                         ("default", true, _) => local,
                         _ => name,
                     };
-                    let component_symbol = ((is_pascal_case(symbol)
+                    let component_symbol = (is_pascal_case(symbol)
                         || (name == "default" && !prefix.is_empty()))
-                        && origin_module.components.contains(local))
                     .then(|| format!("{prefix}{symbol}"));
                     self.bindings.push(PublicBinding {
                         symbol: format!("{prefix}{name}"),
@@ -475,6 +711,7 @@ impl<'graph, 'files> ExportTraversal<'graph, 'files> {
                         package,
                         declaration_path: module,
                         declaration_name: local.to_owned(),
+                        type_declaration: None,
                     });
                 }
                 Err(ambiguity) => {
@@ -607,7 +844,12 @@ impl<'graph, 'files> ExportTraversal<'graph, 'files> {
     fn edge_target(&mut self, record: &ModuleExports<'files>, edge: &Edge) -> Option<&'files Path> {
         let message = match &edge.path {
             Some(path) => {
-                if let Some((path, _)) = self.modules.get_key_value(path.as_path()) {
+                if let Some((path, target)) = self.modules.get_key_value(path.as_path()) {
+                    if is_declaration_file(&record.parsed.file)
+                        && record.package_directory != target.package_directory
+                    {
+                        return None;
+                    }
                     return Some(path);
                 }
                 format!(
@@ -666,4 +908,16 @@ fn resolve_discovery_path(path: &Path, files: &BTreeSet<PathBuf>) -> Option<Path
             .map(|extension| path.with_extension(extension))
             .find(|path| files.contains(path))
     })
+}
+
+fn resolve_declaration_path(path: &Path, files: &BTreeSet<PathBuf>) -> Option<PathBuf> {
+    if matches!(
+        path.extension().and_then(|ext| ext.to_str()),
+        Some("js" | "jsx" | "ts" | "tsx")
+    ) && !is_declaration_file(path)
+    {
+        let path = path.with_extension("d.ts");
+        return files.contains(&path).then_some(path);
+    }
+    resolve_path_candidates(path, files, &[".d.ts"])
 }

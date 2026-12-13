@@ -143,6 +143,14 @@ same key or alias under distinct IDs. Leave `package` out to match an exact
 source expression. When a name is registered with a package, matching that name
 requires compatible origin evidence.
 
+### React factory components
+
+React registry discovery follows public runtime exports. A factory result can
+qualify as a component through a source type annotation or assertion, a matched
+public TypeScript declaration, or a local factory proven to return a JSX
+component. Discovery reports partial details when it can identify the component
+but cannot extract its public props.
+
 ### React palette tokens
 
 `wax registry discover` for React reads module-level `const` palettes exported
