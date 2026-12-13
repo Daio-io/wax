@@ -107,7 +107,7 @@ Use configless discovery: **always pass `--root`** and do not assume configured 
    |-------------|---------|
    | `compose` | `.kt` files with `@Composable`, Gradle Kotlin/Android modules, `build.gradle.kts` with Compose dependencies |
    | `react` | `.tsx`/`.jsx` component exports, `package.json` with `react` dependency |
-   | `swift` | `.swift` files with `View` conformance or `-> some View` component functions, `.xcodeproj`/Package.swift |
+   | `swift` | `.swift` files with `View` conformances and bodies, SwiftUI platform representable conformances (including same-module extensions), or `-> some View` component functions, `.xcodeproj`/Package.swift |
 
 2. Auto-detect design-system source roots when not obvious:
 

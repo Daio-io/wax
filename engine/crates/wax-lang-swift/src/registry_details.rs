@@ -9,16 +9,13 @@ use wax_contract::{
     RegistryDocument, RegistryExtractionStatus, RegistryFieldGap, RegistryParameter,
     RegistryParameterTypeKind, RegistrySignature, RegistrySourceEvidence, RegistrySourceKind,
 };
-use wax_lang_api::{
-    DiscoverRegistryRequest, DiscoverRegistryResult, swift_module_from_source_path,
-};
+use wax_lang_api::{DiscoverRegistryRequest, DiscoverRegistryResult};
 
-use crate::component_detect::collect_component_declarations;
-use crate::discover::SwiftDiscoverError;
-use crate::swift_ast::{
-    ImportBindings, ParseSwiftFileError, ParsedSwiftFile, collect_import_bindings,
-    collect_swift_files, new_parser, parse_swift_file_permissive, unparseable_file_diagnostic,
+use crate::discover::{
+    DiscoverySource, DiscoverySources, SwiftDiscoverError, load_discovery_sources,
 };
+use crate::representable::RepresentableIndex;
+use crate::swift_ast::{ImportBindings, collect_import_bindings};
 
 #[derive(Debug)]
 struct ComponentDeclaration {
@@ -36,13 +33,6 @@ struct IndexedEnum {
 
 // An indexed name with no unique declaration blocks fallback to imports or object classification.
 type EnumIndex<'a> = BTreeMap<(Option<&'a str>, &'a str), Option<IndexedEnum>>;
-
-struct ParsedSource {
-    parsed: ParsedSwiftFile,
-    path: String,
-    module: Option<String>,
-    damaged: bool,
-}
 
 struct ParameterTypeFacts<'a> {
     module: Option<&'a str>,
@@ -135,49 +125,12 @@ pub fn discover_registry_details(
         .iter()
         .map(|root| repo_root.join(root))
         .collect::<Vec<_>>();
-    let mut files = Vec::new();
-    for root in &roots {
-        if !root.exists() {
-            return Err(SwiftDiscoverError::MissingRoot(root.clone()));
-        }
-        collect_swift_files(root, &mut files).map_err(|source| SwiftDiscoverError::Io {
-            context: format!("read Swift root {}", root.display()),
-            source,
-        })?;
-    }
-    files.sort();
-
-    let mut parser =
-        new_parser().map_err(|error| SwiftDiscoverError::ParserInitFailed(error.to_string()))?;
-    let mut sources = Vec::new();
-    let mut damaged_paths = Vec::new();
-    let mut diagnostics = Vec::new();
-    for file in files {
-        let relative_path = repo_relative_path(repo_root, &file);
-        match parse_swift_file_permissive(&mut parser, &file) {
-            Ok(parsed) => {
-                let gap = parsed.parse_gap(&relative_path);
-                let damaged = gap.is_some();
-                if let Some(diagnostic) = gap {
-                    damaged_paths.push(relative_path.clone());
-                    diagnostics.push(diagnostic);
-                }
-                sources.push(ParsedSource {
-                    parsed,
-                    path: relative_path,
-                    module: swift_module_from_source_path(&file),
-                    damaged,
-                });
-            }
-            Err(ParseSwiftFileError::ParseFailed(_)) => {
-                damaged_paths.push(relative_path.clone());
-                diagnostics.push(unparseable_file_diagnostic(&relative_path));
-            }
-            Err(ParseSwiftFileError::Io { context, source }) => {
-                return Err(SwiftDiscoverError::Io { context, source });
-            }
-        }
-    }
+    let DiscoverySources {
+        files: sources,
+        damaged_paths,
+        diagnostics,
+    } = load_discovery_sources(&roots, |file| repo_relative_path(repo_root, file))?;
+    let representables = RepresentableIndex::new(&sources);
 
     let mut enums = EnumIndex::new();
     let mut indexed_paths = BTreeSet::new();
@@ -201,7 +154,7 @@ pub fn discover_registry_details(
     }
     let declarations: Vec<_> = sources
         .iter()
-        .flat_map(|source| component_declarations(source, &enums))
+        .flat_map(|source| component_declarations(source, &enums, &representables))
         .collect();
 
     let mut document = request.registry.clone();
@@ -217,7 +170,11 @@ pub fn discover_registry_details(
     })
 }
 
-fn component_declarations(file: &ParsedSource, enums: &EnumIndex<'_>) -> Vec<ComponentDeclaration> {
+fn component_declarations(
+    file: &DiscoverySource,
+    enums: &EnumIndex<'_>,
+    representables: &RepresentableIndex<'_>,
+) -> Vec<ComponentDeclaration> {
     let root = file.parsed.tree.root_node();
     let source = &file.parsed.source;
     let type_facts = ParameterTypeFacts {
@@ -230,7 +187,8 @@ fn component_declarations(file: &ParsedSource, enums: &EnumIndex<'_>) -> Vec<Com
         local_types: local_type_names(root, source.as_bytes()),
         imports: collect_import_bindings(root, source.as_bytes()),
     };
-    collect_component_declarations(root, source.as_bytes(), true)
+    representables
+        .components(file)
         .into_iter()
         .filter_map(|component| {
             let node = find_component_node(root, component.start_byte)?;

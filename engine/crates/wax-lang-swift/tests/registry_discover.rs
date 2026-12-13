@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 use wax_contract::RegistryDocument;
@@ -1450,5 +1450,267 @@ fn rich_discovery_preserves_nil_literal_initializer_source_spans() -> io::Result
     assert_eq!(param.default, None);
     assert_eq!(param.type_kind, None);
     assert_eq!(param.package, None);
+    Ok(())
+}
+
+fn discover_representable_fixture(
+    repo: &Path,
+    roots: &[&str],
+) -> wax_lang_swift::DiscoverSymbolsResult {
+    SwiftLanguage::new()
+        .discover(&DiscoverRequest {
+            request_type: DiscoverRequestType::Discover,
+            api_version: WIRE_API_VERSION,
+            language_id: "swift".try_into().unwrap(),
+            repo_root: repo.to_string_lossy().into_owned(),
+            roots: roots.iter().map(|root| (*root).to_owned()).collect(),
+        })
+        .expect("discover representables")
+}
+
+#[test]
+fn discovers_inline_swiftui_representable_without_view_body() -> io::Result<()> {
+    let repo = tempfile::tempdir()?;
+    let module = repo.path().join("Sources/DesignSystem");
+    fs::create_dir_all(&module)?;
+    fs::write(
+        module.join("ActivityIndicator.swift"),
+        "import SwiftUI\npublic struct ActivityIndicator: UIViewRepresentable {}\n",
+    )?;
+
+    let result = discover_representable_fixture(repo.path(), &["Sources"]);
+    assert_eq!(
+        result.components,
+        [wax_lang_api::DiscoveredRegistrySymbol::new(
+            "ActivityIndicator".to_owned(),
+            Some("DesignSystem".to_owned()),
+        )]
+    );
+    Ok(())
+}
+
+#[test]
+fn enriches_split_platform_representable_from_the_struct_declaration() -> io::Result<()> {
+    let repo = tempfile::tempdir()?;
+    let module = repo.path().join("Sources/DesignSystem");
+    fs::create_dir_all(module.join("Platform"))?;
+    fs::write(
+        module.join("ActivityIndicator.swift"),
+        "/// A platform progress indicator.\npublic struct ActivityIndicator {\n    public init(spinning: Bool) {}\n}\n",
+    )?;
+    fs::write(
+        module.join("Platform/Bridges.swift"),
+        "#if os(iOS)\nextension ActivityIndicator: SwiftUI.UIViewRepresentable {}\n#elseif os(macOS)\nextension ActivityIndicator: SwiftUI.NSViewRepresentable {}\n#endif\n",
+    )?;
+
+    let result = discover_registry_details(&DiscoverRegistryRequest {
+        api_version: WIRE_API_VERSION,
+        language_id: "swift".try_into().unwrap(),
+        repo_root: repo.path().to_string_lossy().into_owned(),
+        roots: vec!["Sources".to_owned()],
+        registry: serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "components": [{
+                "id": "indicator",
+                "symbol": "ActivityIndicator",
+                "package": "DesignSystem"
+            }]
+        }))
+        .unwrap(),
+    })
+    .expect("enrich platform representable");
+    let details = result.document.components[0].details.as_ref().unwrap();
+    assert_eq!(
+        serde_json::to_value(details).unwrap(),
+        serde_json::json!({
+            "status": "complete",
+            "source_evidence": {
+                "path": "Sources/DesignSystem/ActivityIndicator.swift",
+                "start_line": 2,
+                "end_line": 4
+            },
+            "documentation": "A platform progress indicator.",
+            "signature": {
+                "type_text": "public init(spinning: Bool)",
+                "parameters": [{
+                    "name": "spinning",
+                    "type_text": "Bool",
+                    "type_kind": "boolean",
+                    "required": true
+                }]
+            }
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn discovers_only_unambiguous_local_representable_structs() -> io::Result<()> {
+    let repo = tempfile::tempdir()?;
+    let module = repo.path().join("Sources/DesignSystem");
+    let other = repo.path().join("Sources/Other");
+    let same_module_name = repo.path().join("OtherPackage/Sources/DesignSystem");
+    fs::create_dir_all(&module)?;
+    fs::create_dir_all(&other)?;
+    fs::create_dir_all(&same_module_name)?;
+    fs::write(
+        module.join("Components.swift"),
+        r#"import SwiftUI
+public struct Bridge {}
+public struct Unrelated {}
+private struct Hidden: SwiftUI.NSViewRepresentable {}
+public struct HiddenExtension {}
+public struct Ambiguous: SwiftUI.UIViewRepresentable {}
+struct Shadowed: NSViewRepresentable {}
+struct Qualified: SwiftUI.NSViewControllerRepresentable {}
+struct Namespace {
+    struct Nested: SwiftUI.UIViewRepresentable {}
+}
+"#,
+    )?;
+    fs::write(
+        module.join("LocalTypes.swift"),
+        "protocol NSViewRepresentable {}\nenum Ambiguous {}\n",
+    )?;
+    fs::write(
+        module.join("Bridges.swift"),
+        r#"#if os(iOS)
+extension Bridge: SwiftUI.UIViewRepresentable {}
+#elseif os(macOS)
+extension Bridge: SwiftUI.NSViewRepresentable {}
+#endif
+private extension HiddenExtension: SwiftUI.UIViewRepresentable {}
+extension Namespace.Nested: SwiftUI.UIViewRepresentable {}
+extension Other.Unrelated: SwiftUI.UIViewRepresentable {}
+extension Foreign: SwiftUI.UIViewRepresentable {}
+extension RemoteOnly: SwiftUI.UIViewRepresentable {}
+"#,
+    )?;
+    fs::write(
+        other.join("Components.swift"),
+        "struct Bridge {}\nstruct Unrelated {}\nstruct Foreign {}\n",
+    )?;
+    fs::write(
+        same_module_name.join("Components.swift"),
+        "struct RemoteOnly {}\n",
+    )?;
+
+    let result = discover_representable_fixture(repo.path(), &["Sources", "OtherPackage/Sources"]);
+    assert_eq!(
+        result.components,
+        ["Bridge", "Qualified"].map(|symbol| wax_lang_api::DiscoveredRegistrySymbol::new(
+            symbol,
+            Some("DesignSystem".to_owned()),
+        ))
+    );
+    assert!(
+        discover_representable_fixture(repo.path(), &["Sources/Other"])
+            .components
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn discovers_unqualified_representables_with_source_reexports() -> io::Result<()> {
+    let repo = tempfile::tempdir()?;
+    for (path, source) in [
+        ("Exports/Exports.swift", "@_exported import SwiftUI\n"),
+        ("Facade/Facade.swift", "@_exported import Exports\n"),
+        ("DesignSystem/Exports.swift", "@_exported import Facade\n"),
+        (
+            "DesignSystem/Bridge.swift",
+            "struct SiblingBridge {}\nextension SiblingBridge: UIViewControllerRepresentable {}\n",
+        ),
+        (
+            "Feature/Bridge.swift",
+            "import Facade\nstruct ImportedBridge: NSViewControllerRepresentable {}\n",
+        ),
+        ("Unrelated/Imports.swift", "import SwiftUI\n"),
+        (
+            "Unrelated/Bridge.swift",
+            "struct Unproven: UIViewRepresentable {}\n",
+        ),
+    ] {
+        let file = repo.path().join("Sources").join(path);
+        fs::create_dir_all(file.parent().unwrap())?;
+        fs::write(file, source)?;
+    }
+
+    let result = discover_representable_fixture(repo.path(), &["Sources"]);
+    assert_eq!(result.symbols(), ["ImportedBridge", "SiblingBridge"]);
+    assert!(
+        discover_representable_fixture(repo.path(), &["Sources/Feature"])
+            .components
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn discovers_extension_qualified_with_its_own_module() -> io::Result<()> {
+    let repo = tempfile::tempdir()?;
+    let module = repo.path().join("Sources/DesignSystem");
+    fs::create_dir_all(&module)?;
+    fs::write(module.join("Bridge.swift"), "struct Bridge {}\n")?;
+    fs::write(
+        module.join("Conformance.swift"),
+        "extension DesignSystem.Bridge: SwiftUI.UIViewRepresentable {}\n",
+    )?;
+
+    let result = discover_representable_fixture(repo.path(), &["Sources"]);
+    assert_eq!(result.symbols(), ["Bridge"]);
+    Ok(())
+}
+
+#[test]
+fn selective_import_proves_only_its_swiftui_representable_protocol() -> io::Result<()> {
+    let repo = tempfile::tempdir()?;
+    fs::write(
+        repo.path().join("Bridge.swift"),
+        "import protocol SwiftUI.UIViewRepresentable\nstruct Bridge: UIViewRepresentable {}\nstruct Unproven: NSViewRepresentable {}\n",
+    )?;
+    let result = discover_representable_fixture(repo.path(), &["."]);
+    assert_eq!(result.symbols(), ["Bridge"]);
+    Ok(())
+}
+
+#[test]
+fn representable_details_keep_partial_evidence_and_ignore_damaged_extensions() -> io::Result<()> {
+    let repo = tempfile::tempdir()?;
+    fs::write(
+        repo.path().join("Bridge.swift"),
+        r#"struct Synthesized: SwiftUI.UIViewRepresentable {}
+struct Damaged {}
+extension Damaged: SwiftUI.NSViewRepresentable {
+    let broken = )
+}
+"#,
+    )?;
+
+    let result = discover_registry_details(&DiscoverRegistryRequest {
+        api_version: WIRE_API_VERSION,
+        language_id: "swift".try_into().unwrap(),
+        repo_root: repo.path().to_string_lossy().into_owned(),
+        roots: vec![".".to_owned()],
+        registry: serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "components": [
+                {"id": "synthesized", "symbol": "Synthesized"},
+                {"id": "damaged", "symbol": "Damaged"}
+            ]
+        }))
+        .unwrap(),
+    })
+    .expect("enrich with malformed extension");
+    let details = serde_json::to_value(&result.document.components).unwrap();
+    assert_eq!(details[0]["details"]["status"], "partial");
+    assert_eq!(details[0]["details"]["source_evidence"]["start_line"], 1);
+    assert_eq!(
+        details[0]["details"]["field_gaps"][0]["field"],
+        "signature.parameters"
+    );
+    assert_eq!(details[1]["details"]["status"], "unavailable");
+    assert_eq!(result.diagnostics[0].code, "parse_failed");
     Ok(())
 }
