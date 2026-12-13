@@ -818,7 +818,7 @@ impl<'a> ReactWrapperCallees<'a> {
         self.value_import(&root.to_id()).is_some_and(|import| {
             matches!(
                 import.package,
-                ImportPackage::BaseUi | ImportPackage::External | ImportPackage::MuiTypes
+                ImportPackage::BaseUi | ImportPackage::External
             ) && (is_member || !matches!(import.name, ImportName::Namespace))
         })
     }

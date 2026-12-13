@@ -3493,6 +3493,26 @@ const Private: ReactComponent<Props> = make('config');
 }
 
 #[test]
+fn type_and_enum_reexports_do_not_emit_unresolved_export_diagnostics() -> io::Result<()> {
+    let result = details_for_files(
+        &["src"],
+        &[
+            (
+                "src/index.ts",
+                "export { Button, ButtonProps, Size } from './button';",
+            ),
+            (
+                "src/button.tsx",
+                "export function Button() { return <button />; } export interface ButtonProps { label: string } export enum Size { Small, Large }",
+            ),
+        ],
+        serde_json::json!([{"id": "button", "symbol": "Button"}]),
+    )?;
+    assert!(result.diagnostics.is_empty());
+    Ok(())
+}
+
+#[test]
 fn callable_types_require_react_jsx_element_evidence() -> io::Result<()> {
     let files = [(
         "src/index.tsx",

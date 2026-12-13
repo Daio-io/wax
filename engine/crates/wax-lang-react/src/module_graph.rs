@@ -547,6 +547,15 @@ pub(crate) fn declared_names(decl: &Decl) -> Vec<String> {
             }
             names
         }
+        Decl::TsInterface(interface) => vec![interface.id.sym.to_string()],
+        Decl::TsTypeAlias(alias) => vec![alias.id.sym.to_string()],
+        Decl::TsEnum(enum_decl) => vec![enum_decl.id.sym.to_string()],
+        Decl::TsModule(module) => match &module.id {
+            swc_ecma_ast::TsModuleName::Ident(ident) => vec![ident.sym.to_string()],
+            swc_ecma_ast::TsModuleName::Str(string) => {
+                vec![string.value.to_string_lossy().into_owned()]
+            }
+        },
         _ => Vec::new(),
     }
 }

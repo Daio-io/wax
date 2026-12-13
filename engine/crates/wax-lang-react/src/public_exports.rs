@@ -299,11 +299,12 @@ impl<'a> ModuleExports<'a> {
                 ModuleItem::Stmt(Stmt::Decl(decl)) if has_value(decl) => {
                     record.locals.extend(declared_names(decl));
                 }
-                ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export))
-                    if has_value(&export.decl) =>
-                {
-                    for name in declared_names(&export.decl) {
-                        record.locals.insert(name.clone());
+                ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => {
+                    let names = declared_names(&export.decl);
+                    if has_value(&export.decl) {
+                        record.locals.extend(names.iter().cloned());
+                    }
+                    for name in names {
                         record.exports.insert(name.clone(), Target::Local(name));
                     }
                 }
@@ -369,7 +370,7 @@ impl<'a> ModuleExports<'a> {
                             ExportSpecifier::Default(default) => {
                                 (default.exported.sym.to_string(), Some("default".to_owned()))
                             }
-                            _ => continue,
+                            ExportSpecifier::Named(_) => continue,
                         };
                         let target = if let Some(src) = &export.src {
                             Target::Remote {
