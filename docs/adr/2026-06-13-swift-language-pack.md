@@ -17,11 +17,18 @@ Add `wax-lang-swift` as a `tree-sitter-swift` backed language pack. Swift v1 det
 registry-backed calls, and simple member-qualified calls by final member name. It
 implements both `scan` and `discover` over the existing stdio wire protocol.
 
+Registry publishers can supply complete export and re-export evidence for
+pinned module versions in the optional `swift_module_exports` field.
+For unqualified calls with multiple whole-module imports, a package match
+requires complete coverage of the reachable modules and one defining module.
+Multiple paths to the same defining module count once. The scan records the
+defining module using the existing package-match evidence.
+
 ## Consequences
 
 - SwiftUI projects can scan and discover design-system registries through the same
   CLI workflow as Compose and React.
-- The scanner remains static and deterministic, but does not perform Swift module
-  or type resolution.
+- The scanner remains static and deterministic and relies on import syntax and
+  publisher-supplied evidence for module attribution.
 - Future SwiftPM/Xcode/SourceKit-aware resolution can build on this pack without
   changing the engine contract.

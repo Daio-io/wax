@@ -20,9 +20,27 @@
       "items": {
         "$ref": "#/$defs/registry_token"
       }
+    },
+    "swift_module_exports": {
+      "description": "Complete own importable names and whole-module re-exports for pinned Swift module versions.",
+      "type": "object",
+      "propertyNames": { "minLength": 1 },
+      "additionalProperties": {
+        "type": "object",
+        "required": ["symbols", "reexports"],
+        "properties": {
+          "symbols": { "$ref": "#/$defs/swift_export_names" },
+          "reexports": { "$ref": "#/$defs/swift_export_names" }
+        }
+      }
     }
   },
   "$defs": {
+    "swift_export_names": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1 }
+    },
     "token_category": {
       "type": "string",
       "enum": ["color", "spacing", "typography", "radius", "elevation", "aspect_ratio", "aspect-ratio", "ratio", "unknown"]

@@ -45,9 +45,83 @@ pub struct RegistryDocument {
     /// Token entries. May be empty for component-only registries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tokens: Vec<RegistryToken>,
+    /// Publisher-supplied export evidence for pinned Swift module versions.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_swift_module_exports"
+    )]
+    pub swift_module_exports: Option<SwiftModuleExports>,
     /// Unknown root fields preserved across round trips.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// Complete export evidence indexed by Swift module name.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(transparent)]
+pub struct SwiftModuleExports(pub BTreeMap<String, SwiftModuleExport>);
+
+/// A pinned Swift module's own importable names and whole-module re-exports.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SwiftModuleExport {
+    /// All importable names defined by this module.
+    pub symbols: Vec<String>,
+    /// All modules this module re-exports in full.
+    pub reexports: Vec<String>,
+    /// Unknown fields preserved across round trips.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+fn deserialize_present_swift_module_exports<'de, D>(
+    deserializer: D,
+) -> Result<Option<SwiftModuleExports>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    SwiftModuleExports::deserialize(deserializer).map(Some)
+}
+
+impl SwiftModuleExports {
+    /// Parses and validates export evidence from a registry JSON field.
+    ///
+    /// # Errors
+    ///
+    /// Returns a registry error if the value has an invalid shape or names.
+    pub fn from_value(value: &Value) -> Result<Self, RegistryError> {
+        let exports = Self::deserialize(value)?;
+        exports.validate()?;
+        Ok(exports)
+    }
+
+    /// Validates module, symbol, and re-export names.
+    ///
+    /// # Errors
+    ///
+    /// Returns a contract violation for empty names or duplicates within an array.
+    pub fn validate(&self) -> Result<(), RegistryError> {
+        for (module, exports) in &self.0 {
+            require_non_empty("swift_module_exports module name", module)?;
+            for (field, names) in [
+                ("symbols", &exports.symbols),
+                ("reexports", &exports.reexports),
+            ] {
+                let mut seen = BTreeSet::new();
+                for (index, name) in names.iter().enumerate() {
+                    let field = format!("swift_module_exports.{module}.{field}[{index}]");
+                    require_non_empty(&field, name)?;
+                    if !seen.insert(name) {
+                        return Err(RegistryError::ContractViolation {
+                            field,
+                            message: format!("duplicate name `{name}`"),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Component entry in a published registry.
@@ -452,6 +526,9 @@ impl RegistryDocument {
             }
         }
 
+        if let Some(exports) = &self.swift_module_exports {
+            exports.validate()?;
+        }
         validate_css_variant_links(&self.tokens)
     }
 }

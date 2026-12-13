@@ -359,8 +359,11 @@ impl ImportBindings {
 
     /// Returns the module prefix for a symbol used at a call site, when known.
     pub(crate) fn package_for_symbol(&self, symbol: &str) -> Option<String> {
-        if let Some(package) = self.symbol_packages.get(symbol) {
-            return Some(package.clone());
+        if let Some(modules) = self.selective_imports.get(symbol) {
+            return match modules.len() {
+                1 => modules.first().cloned(),
+                _ => None,
+            };
         }
 
         match self.module_imports.len() {
@@ -368,6 +371,13 @@ impl ImportBindings {
             1 => Some(self.module_imports[0].clone()),
             _ => None,
         }
+    }
+
+    /// Returns whether the same name is selectively imported from distinct modules.
+    pub(crate) fn selective_import_is_ambiguous(&self, symbol: &str) -> bool {
+        self.selective_imports
+            .get(symbol)
+            .is_some_and(|modules| modules.len() > 1)
     }
 
     /// Returns the import package for a call site, preferring an explicit qualifier.
@@ -417,6 +427,7 @@ pub(crate) fn collect_import_bindings(
     }
 
     bindings.module_imports.sort();
+    bindings.module_imports.dedup();
     bindings
 }
 

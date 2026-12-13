@@ -720,3 +720,33 @@ fn css_variant_links_roundtrip_in_authored_order_and_validate() {
     });
     assert!(registry_from_json(&invalid.to_string()).is_err());
 }
+
+#[test]
+fn swift_module_exports_require_complete_named_evidence() {
+    let schema = registry_schema();
+    for evidence in [
+        serde_json::json!({"Design": {"symbols": ["Button"], "reexports": ["Base"]}}),
+        serde_json::json!({"Empty": {"symbols": [], "reexports": []}}),
+        serde_json::json!({}),
+    ] {
+        let input = serde_json::json!({"schema_version": 1, "swift_module_exports": evidence});
+        assert_schema_valid(&schema, &input);
+        let document = registry_from_json(&input.to_string()).unwrap();
+        assert_eq!(serde_json::to_value(document).unwrap(), input);
+    }
+
+    for evidence in [
+        serde_json::json!(null),
+        serde_json::json!({"": {"symbols": [], "reexports": []}}),
+        serde_json::json!({"Design": {"symbols": []}}),
+        serde_json::json!({"Design": {"reexports": []}}),
+        serde_json::json!({"Design": {"symbols": [""], "reexports": []}}),
+        serde_json::json!({"Design": {"symbols": [], "reexports": [""]}}),
+        serde_json::json!({"Design": {"symbols": ["Button", "Button"], "reexports": []}}),
+        serde_json::json!({"Design": {"symbols": [], "reexports": ["Base", "Base"]}}),
+    ] {
+        let input = serde_json::json!({"schema_version": 1, "swift_module_exports": evidence});
+        assert_schema_invalid(&schema, &input);
+        assert!(registry_from_json(&input.to_string()).is_err(), "{input}");
+    }
+}

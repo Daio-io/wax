@@ -8,7 +8,7 @@ use wax_contract::{
     CalleeOrigin, DesignSystemComponent, DesignSystemToken, Diagnostic, DiagnosticSeverity,
     HardcodedStyleSite, IdentityStability, LocalComponent, MatchStatus, ParentScope,
     ResolutionEvidence, ResolutionEvidenceKind, ScanStatus, SourceLocation, StyleContext,
-    TokenCategory, TokenSite, UsageSite,
+    SwiftModuleExports, TokenCategory, TokenSite, UsageSite,
 };
 
 use crate::component_detect::{
@@ -19,10 +19,11 @@ use crate::swift_ast::{
     parse_swift_file_permissive, token_root_is_shadowed, unparseable_file_diagnostic,
 };
 use wax_lang_api::{
-    RegistryComponentIndex, RegistryTokenIndex, RootResolutionError, ScanConfig, TokenMatch,
-    classify_registry_usage, normalize_repo_relative_path, path_matches_any, registry_token_index,
-    resolve_source_roots, root_not_found_code, root_not_found_message, scan_registry_components,
-    static_dotted_token_path, swift_module_from_source_path,
+    RegistryComponentIndex, RegistryImportMatch, RegistryTokenIndex, RootResolutionError,
+    ScanConfig, TokenMatch, classify_registry_usage, normalize_repo_relative_path,
+    path_matches_any, registry_token_index, resolve_source_roots, root_not_found_code,
+    root_not_found_message, scan_registry_components, static_dotted_token_path,
+    swift_module_from_source_path,
 };
 
 /// Parsed Swift scan configuration from the engine request payload.
@@ -251,6 +252,7 @@ struct RegistryIndex {
     components: RegistryComponentIndex,
     tokens: Vec<DesignSystemToken>,
     token_index: RegistryTokenIndex,
+    swift_module_exports: Option<SwiftModuleExports>,
 }
 
 fn load_registry(path: &Path) -> Result<RegistryIndex, TreeSitterScanError> {
@@ -290,11 +292,20 @@ fn load_registry(path: &Path) -> Result<RegistryIndex, TreeSitterScanError> {
             reason: err.to_string(),
         }
     })?;
+    let swift_module_exports = value
+        .get("swift_module_exports")
+        .map(SwiftModuleExports::from_value)
+        .transpose()
+        .map_err(|err| TreeSitterScanError::RegistryInvalid {
+            path: path.to_path_buf(),
+            reason: format!("invalid swift_module_exports: {err}"),
+        })?;
 
     Ok(RegistryIndex {
         components,
         tokens: token_index.tokens.clone(),
         token_index,
+        swift_module_exports,
     })
 }
 
@@ -512,6 +523,28 @@ fn import_identity_is_ambiguous(call_site: &ResolvedCallSite, imports: &ImportBi
         && imports.module_imports.len() > 1
 }
 
+fn unique_export_owner<'a>(
+    exports: &'a SwiftModuleExports,
+    imports: &'a [String],
+    symbol: &str,
+) -> Option<&'a str> {
+    let mut pending: Vec<_> = imports.iter().map(String::as_str).collect();
+    let mut visited = BTreeSet::new();
+    let mut owner = None;
+    while let Some(module) = pending.pop() {
+        if !visited.insert(module) {
+            continue;
+        }
+        // Even a module with no matching symbol must account for its own re-exports.
+        let evidence = exports.0.get(module)?;
+        if evidence.symbols.iter().any(|name| name == symbol) && owner.replace(module).is_some() {
+            return None;
+        }
+        pending.extend(evidence.reexports.iter().map(String::as_str));
+    }
+    owner
+}
+
 fn index_local_components_from_source(
     root: tree_sitter::Node<'_>,
     source: &[u8],
@@ -597,9 +630,32 @@ fn extract_usage_from_source(
                 });
             } else if parent.is_some() || registry.components.contains_name(&call_site.symbol) {
                 let symbol = &call_site.symbol;
+                let whole_module_imports_ambiguous =
+                    import_identity_is_ambiguous(&call_site, &imports);
+                let registry_match = registry
+                    .components
+                    .resolve(symbol, import_package.as_deref());
+                let export_owner = if whole_module_imports_ambiguous
+                    && registry.components.contains_name(symbol)
+                    && !matches!(
+                        registry_match,
+                        Some((RegistryImportMatch::LegacyNameOnly, _))
+                    ) {
+                    registry.swift_module_exports.as_ref().and_then(|exports| {
+                        unique_export_owner(exports, &imports.module_imports, symbol)
+                    })
+                } else {
+                    None
+                };
+                let registry_match = match export_owner {
+                    Some(owner) => registry.components.resolve(symbol, Some(owner)),
+                    None => registry_match,
+                };
+                let import_package = import_package.or_else(|| export_owner.map(str::to_owned));
                 let package = import_package.as_deref();
-                let registry_match = registry.components.resolve(symbol, package);
-                let import_is_ambiguous = import_identity_is_ambiguous(&call_site, &imports);
+                let import_is_ambiguous = package.is_none()
+                    && (whole_module_imports_ambiguous
+                        || imports.selective_import_is_ambiguous(symbol));
                 let classification = classify_registry_usage(
                     registry_match.map(|(classification, _)| classification),
                     import_is_ambiguous,
@@ -1752,6 +1808,7 @@ mod tests {
             .expect("valid component fixture"),
             tokens: Vec::new(),
             token_index: RegistryTokenIndex::default(),
+            swift_module_exports: None,
         }
     }
 

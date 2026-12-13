@@ -652,6 +652,7 @@ fn sample_registry_request() -> DiscoverRegistryRequest {
                 extra: Map::new(),
             }],
             tokens: Vec::new(),
+            swift_module_exports: None,
             extra: Map::new(),
         },
     }

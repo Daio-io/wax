@@ -394,6 +394,7 @@ fn replacement_registry() -> RegistryDocument {
             details: None,
             extra: Map::new(),
         }],
+        swift_module_exports: None,
         extra: Map::from_iter([("owner".to_owned(), json!("design-systems"))]),
     }
 }

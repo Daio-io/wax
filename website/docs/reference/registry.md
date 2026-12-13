@@ -39,6 +39,44 @@ Known token categories are `color`, `spacing`, `typography`, `radius`,
 `elevation`, `aspect_ratio`, and `unknown`. Registries also accept `ratio`
 and `aspect-ratio` as input spellings for `aspect_ratio`.
 
+### Swift module exports
+
+A publisher can add the optional root field `swift_module_exports` to a Swift
+registry. Each module entry describes a pinned module version and asserts
+complete coverage. List all importable names defined by that module in
+`symbols` and all modules it re-exports in full in `reexports`. Both arrays
+are required. Use an empty array when there are none. Names in each array
+must be nonempty and unique.
+
+For example, this synthetic registry records a component defined by
+`AcmeControls` and also visible through `AcmeUI`.
+
+```json
+{
+  "schema_version": 1,
+  "components": [
+    {"id": "ds.badge", "symbol": "StatusBadge", "package": "AcmeControls"}
+  ],
+  "swift_module_exports": {
+    "AcmeControls": {"symbols": ["StatusBadge", "BadgeStyle"], "reexports": []},
+    "AcmeUI": {"symbols": [], "reexports": ["AcmeControls"]}
+  }
+}
+```
+
+Record evidence from the public API and whole-module re-export declarations
+for the pinned versions. A registry's component list can omit public
+functions, types, or other names that compete with a registered component.
+Update the evidence when the pinned module versions change and omit entries
+whose complete exports you cannot establish.
+
+For an unqualified component call with multiple whole-module imports, Wax
+follows re-exports and requires coverage for every reachable module. A direct
+import and a re-export of the same name from the same defining module count
+as one owner. Wax attributes the call to the registry when the sole owner
+matches the component's `package`. Competing owners or missing coverage
+leave the import ambiguous.
+
 ### Inherited React props
 
 A signature parameter named `...` represents a base type whose props the
