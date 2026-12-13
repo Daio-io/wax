@@ -739,6 +739,25 @@ fn swift_competing_selective_imports_remain_ambiguous_with_exports() {
 }
 
 #[test]
+fn swift_competing_selective_imports_without_module_imports_remain_ambiguous() {
+    let facts = scan_activity_indicator(
+        Some(activity_indicator_exports()),
+        &[(
+            "Competing.swift",
+            "import struct Other.ActivityIndicator\\nimport struct SwiftUIX.ActivityIndicator\\nfunc render() { ActivityIndicator() }",
+        )],
+    );
+
+    assert_eq!(facts.usage_sites.len(), 1);
+    assert_eq!(facts.usage_sites[0].match_status, MatchStatus::Candidate);
+    assert_eq!(
+        facts.usage_sites[0].resolution_evidence.kind,
+        wax_contract::ResolutionEvidenceKind::RegistryImportAmbiguous
+    );
+    assert_eq!(facts.usage_sites[0].resolution_evidence.package, None);
+}
+
+#[test]
 fn swift_reexport_cycle_and_diamond_count_the_defining_module_once() {
     let mut exports = activity_indicator_exports();
     exports["Umbrella"] = serde_json::json!({"symbols": [], "reexports": ["Left", "Right"]});

@@ -59,7 +59,7 @@ impl ParameterTypeFacts<'_> {
         {
             return Some(&enum_facts.values);
         }
-        if self.imports.symbol_packages.contains_key(name) {
+        if self.imports.has_selective_import(name) {
             let (module, _) = self.imports.token_origin(name)?;
             return self.enums.get(&(Some(module), name)).and_then(|facts| {
                 facts.as_ref().and_then(|facts| {
@@ -445,7 +445,7 @@ fn package_for_parameter_type(
     {
         return None;
     }
-    type_facts.imports.symbol_packages.get(direct_type).cloned()
+    type_facts.imports.package_for_symbol(direct_type)
 }
 
 fn find_direct_initializer<'tree>(

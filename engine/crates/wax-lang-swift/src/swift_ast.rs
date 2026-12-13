@@ -322,8 +322,6 @@ fn swift_binding_matches(node: tree_sitter::Node<'_>, source: &[u8], name: &str)
 /// Import bindings collected from Swift `import` declarations in one source file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ImportBindings {
-    /// Maps local symbol names to the module prefix they were imported from.
-    pub symbol_packages: BTreeMap<String, String>,
     /// Module imports that expose all public symbols from a module.
     pub module_imports: Vec<String>,
     selective_imports: BTreeMap<String, BTreeSet<String>>,
@@ -380,6 +378,11 @@ impl ImportBindings {
             .is_some_and(|modules| modules.len() > 1)
     }
 
+    /// Returns whether a name is introduced by any selective import.
+    pub(crate) fn has_selective_import(&self, symbol: &str) -> bool {
+        self.selective_imports.contains_key(symbol)
+    }
+
     /// Returns the import package for a call site, preferring an explicit qualifier.
     pub(crate) fn package_for_call(&self, symbol: &str, qualifier: Option<&str>) -> Option<String> {
         if let Some(qualifier) = qualifier.filter(|value| !value.is_empty()) {
@@ -409,9 +412,6 @@ pub(crate) fn collect_import_bindings(
                         .entry(symbol.to_owned())
                         .or_default()
                         .insert(package.to_owned());
-                    bindings
-                        .symbol_packages
-                        .insert(symbol.to_owned(), package.to_owned());
                 }
             } else {
                 bindings.module_imports.push(module_name);
@@ -475,10 +475,8 @@ struct Screen: View {
         let bindings = collect_import_bindings(tree.root_node(), source.as_bytes());
 
         assert_eq!(bindings.module_imports, vec!["AcmeDesignSystem", "SwiftUI"]);
-        assert_eq!(
-            bindings.symbol_packages.get("URL"),
-            Some(&"Foundation".to_owned())
-        );
+        assert!(bindings.has_selective_import("URL"));
+        assert!(!bindings.selective_import_is_ambiguous("URL"));
         assert_eq!(bindings.package_for_symbol("Button"), None);
         assert_eq!(
             bindings.package_for_call("Button", Some("SwiftUI")),

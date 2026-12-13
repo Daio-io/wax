@@ -519,7 +519,7 @@ fn unresolved_origin(
 
 fn import_identity_is_ambiguous(call_site: &ResolvedCallSite, imports: &ImportBindings) -> bool {
     call_site.qualifier.is_none()
-        && !imports.symbol_packages.contains_key(&call_site.symbol)
+        && !imports.has_selective_import(&call_site.symbol)
         && imports.module_imports.len() > 1
 }
 
@@ -667,10 +667,10 @@ fn extract_usage_from_source(
                                 package,
                                 symbol,
                                 call_site.qualifier.as_deref(),
-                                imports
-                                    .symbol_packages
-                                    .get(symbol)
-                                    .is_some_and(|package| is_framework_swiftui_module(package)),
+                                imports.has_selective_import(symbol)
+                                    && imports.token_origin(symbol).is_some_and(|(module, _)| {
+                                        is_framework_swiftui_module(module)
+                                    }),
                             ),
                             imports
                                 .module_imports
