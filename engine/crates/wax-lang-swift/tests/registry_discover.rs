@@ -74,6 +74,7 @@ fn discover_registry_details_extracts_direct_component_api_facts() {
                         "type_text": "Bool",
                         "type_kind": "boolean",
                         "description": "Whether the button ignores interaction.",
+                        "package": "SwiftUI",
                         "required": true
                     }
                 ]
@@ -286,6 +287,7 @@ import SwiftUI
 public func Button(variant: Variant) -> some View {
     Text("Button")
 }
+
 "#,
     )?;
     let registry: RegistryDocument = serde_json::from_value(serde_json::json!({
@@ -313,6 +315,56 @@ public func Button(variant: Variant) -> some View {
 
     assert_eq!(parameter.package.as_deref(), Some("Styles"));
     assert_eq!(parameter.allowed_values, ["primary", "secondary"]);
+    Ok(())
+}
+
+#[test]
+fn discover_registry_details_keeps_competing_selective_type_imports_ambiguous() -> io::Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let styles = tempdir.path().join("Sources/Styles");
+    let other = tempdir.path().join("Sources/Other");
+    let app = tempdir.path().join("Sources/App");
+    fs::create_dir_all(&styles)?;
+    fs::create_dir_all(&other)?;
+    fs::create_dir_all(&app)?;
+    fs::write(
+        styles.join("Variant.swift"),
+        "public enum Variant { case primary }\n",
+    )?;
+    fs::write(
+        other.join("Variant.swift"),
+        "public enum Variant { case alternate }\n",
+    )?;
+    fs::write(
+        app.join("Button.swift"),
+        "import enum Styles.Variant\nimport enum Other.Variant\nimport SwiftUI\n\
+         public func Button(variant: Variant) -> some View { Text(\"Button\") }\n",
+    )?;
+    let registry: RegistryDocument = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "components": [{"id": "button", "symbol": "Button", "package": "App"}]
+    }))
+    .expect("registry fixture");
+
+    let result = discover_registry_details(&DiscoverRegistryRequest {
+        api_version: WIRE_API_VERSION,
+        language_id: "swift".try_into().unwrap(),
+        repo_root: tempdir.path().to_string_lossy().into_owned(),
+        roots: vec!["Sources".to_owned()],
+        registry,
+    })
+    .expect("registry discovery should succeed");
+    let parameter = &result.document.components[0]
+        .details
+        .as_ref()
+        .expect("button should be enriched")
+        .signature
+        .as_ref()
+        .expect("button should have a signature")
+        .parameters[0];
+
+    assert_eq!(parameter.package, None);
+    assert!(parameter.allowed_values.is_empty());
     Ok(())
 }
 
@@ -1449,7 +1501,7 @@ fn rich_discovery_preserves_nil_literal_initializer_source_spans() -> io::Result
     assert_eq!(param.required, Some(true));
     assert_eq!(param.default, None);
     assert_eq!(param.type_kind, None);
-    assert_eq!(param.package, None);
+    assert_eq!(param.package.as_deref(), Some("SwiftUI"));
     Ok(())
 }
 

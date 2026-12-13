@@ -21,6 +21,7 @@
       {
         "description": "Visible label. Keep it to a short verb phrase such as \"Save\".",
         "name": "title",
+        "package": "SwiftUI",
         "required": true,
         "type_kind": "string",
         "type_text": "String"
@@ -41,6 +42,7 @@
         "default": "true",
         "description": "When false, the button ignores input and renders as disabled.",
         "name": "isEnabled",
+        "package": "SwiftUI",
         "required": false,
         "type_kind": "boolean",
         "type_text": "Bool"
@@ -48,6 +50,7 @@
       {
         "description": "Called when the user activates the button.",
         "name": "action",
+        "package": "SwiftUI",
         "required": true,
         "type_kind": "function",
         "type_text": "@escaping () -> Void"

@@ -125,7 +125,7 @@ fn unqualified_swiftui_visible(
     declarations: &BTreeMap<(&Path, &str), Option<Node<'_>>>,
 ) -> bool {
     !declarations.contains_key(&(module_root, protocol))
-        && if imports.symbol_packages.contains_key(protocol) {
+        && if imports.has_selective_import(protocol) {
             imports
                 .token_origin(protocol)
                 .is_some_and(|(origin, _)| origin == "SwiftUI")

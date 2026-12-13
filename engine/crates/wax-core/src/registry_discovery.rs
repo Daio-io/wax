@@ -391,6 +391,7 @@ pub fn discover_registry(
         schema_version: REGISTRY_SCHEMA_VERSION,
         components: Vec::new(),
         tokens: Vec::new(),
+        swift_module_exports: None,
         extra: serde_json::Map::new(),
     });
     let creator_seed = seed.clone();
