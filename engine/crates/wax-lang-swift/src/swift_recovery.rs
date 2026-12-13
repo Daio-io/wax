@@ -1,4 +1,7 @@
-//! Byte-preserving recovery for Swift syntax unsupported by the bundled grammar.
+//! Recover Swift syntax unsupported by the bundled grammar.
+//!
+//! Recovery first masks verified syntax in a byte-preserving source buffer, then reparses
+//! conditional switch directives only when the resulting tree confirms they enclose case arms.
 
 use tree_sitter::{Node, Parser, Point, Tree};
 
@@ -107,15 +110,26 @@ struct DirectiveGroup<'tree> {
     balanced: bool,
 }
 
+/// Tree and first unbalanced conditional switch directive found during recovery.
+pub(crate) struct SwitchRecovery {
+    /// Reparsed tree when candidate directives could be safely recovered.
+    pub(crate) tree: Option<Tree>,
+    /// Earliest directive that could not be balanced within its switch.
+    pub(crate) unbalanced_directive: Option<Point>,
+}
+
 /// Reparse confirmed conditional switch cases and locate unbalanced case directives.
 pub(crate) fn recover_conditional_switches(
     parser: &mut Parser,
     tree: &Tree,
     source: &[u8],
-) -> (Option<Tree>, Option<Point>) {
+) -> SwitchRecovery {
     let groups = switch_directive_candidates(tree.root_node(), source);
     if groups.is_empty() {
-        return (None, None);
+        return SwitchRecovery {
+            tree: None,
+            unbalanced_directive: None,
+        };
     }
 
     let mut trial = source.to_vec();
@@ -128,7 +142,10 @@ pub(crate) fn recover_conditional_switches(
     // Without the directives, the grammar can identify the actual switch entries
     // even when it initially mistook the whole switch for a trailing closure.
     let Some(parsed) = parser.parse(&trial, None) else {
-        return (None, None);
+        return SwitchRecovery {
+            tree: None,
+            unbalanced_directive: None,
+        };
     };
     let mut rejected = Vec::new();
     let mut unbalanced = None;
@@ -159,10 +176,16 @@ pub(crate) fn recover_conditional_switches(
     }
 
     if rejected.is_empty() {
-        return (Some(parsed), unbalanced);
+        return SwitchRecovery {
+            tree: Some(parsed),
+            unbalanced_directive: unbalanced,
+        };
     }
     if rejected.len() == groups.len() {
-        return (None, unbalanced);
+        return SwitchRecovery {
+            tree: None,
+            unbalanced_directive: unbalanced,
+        };
     }
     for group in rejected {
         for directive in &group.directives {
@@ -170,7 +193,10 @@ pub(crate) fn recover_conditional_switches(
             trial[range.clone()].copy_from_slice(&source[range]);
         }
     }
-    (parser.parse(&trial, None), unbalanced)
+    SwitchRecovery {
+        tree: parser.parse(&trial, None),
+        unbalanced_directive: unbalanced,
+    }
 }
 
 fn switch_directive_candidates<'tree>(

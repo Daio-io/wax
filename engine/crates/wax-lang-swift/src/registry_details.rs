@@ -515,9 +515,7 @@ fn is_public_declaration(node: tree_sitter::Node<'_>, source: &[u8]) -> bool {
 }
 
 fn signature_text(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
-    let end = node
-        .child_by_field_name("body")
-        .map_or(node.end_byte(), |body| body.start_byte());
+    let end = end_before_body(node);
     let signature = std::str::from_utf8(source.get(node.start_byte()..end)?).ok()?;
     non_empty(signature.trim())
 }
@@ -532,9 +530,7 @@ fn parameters_from_initializer(
     let children = initializer.named_children(&mut cursor).collect::<Vec<_>>();
     // The last parameter's default must stop before the body so assignments such
     // as `self.title = title` are never read as a default value.
-    let parameters_end = initializer
-        .child_by_field_name("body")
-        .map_or(initializer.end_byte(), |body| body.start_byte());
+    let parameters_end = end_before_body(initializer);
     for (index, child) in children.iter().enumerate() {
         if child.kind() != "parameter" {
             continue;
@@ -568,6 +564,11 @@ fn parameters_from_initializer(
         parameters.push(parameter);
     }
     parameters
+}
+
+fn end_before_body(node: tree_sitter::Node<'_>) -> usize {
+    node.child_by_field_name("body")
+        .map_or(node.end_byte(), |body| body.start_byte())
 }
 
 fn classify_parameter_type(

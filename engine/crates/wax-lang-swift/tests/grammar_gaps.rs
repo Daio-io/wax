@@ -501,6 +501,29 @@ struct After: View {
 }
 
 #[test]
+fn recovers_plain_conditional_switch_case_and_following_view_coordinates() {
+    let source = r#"import SwiftUI
+func platform(_ value: Int) {
+    switch value {
+    #if os(macOS)
+    case 1: PrimaryButton(title: "mac")
+    #endif
+    default: break
+    }
+}
+struct After: View {
+    var body: some View { PrimaryButton(title: "after") }
+}
+"#;
+    let facts = assert_recovers_following_view(source, 10);
+    assert_eq!(facts.usage_sites.len(), 2);
+    assert_eq!(facts.usage_sites[0].location.line, 5);
+    assert_eq!(facts.usage_sites[0].location.column, Some(13));
+    assert_eq!(facts.usage_sites[1].location.line, 11);
+    assert_eq!(facts.usage_sites[1].location.column, Some(27));
+}
+
+#[test]
 fn diagnoses_unbalanced_conditional_switch_case_even_after_an_unconditional_case() {
     let source = r#"import SwiftUI
 func platform(_ value: Int) {
@@ -538,6 +561,10 @@ fn leaves_malformed_type_declarations_diagnosable() {
         "struct Empty { init(nilLiteral: (,)) {} }",
         "protocol Example { associatedtype T = where T == U }",
         "protocol Example { associatedtype T = U where T == }",
+        // Recovery deliberately covers a single-word default only; generic defaults and
+        // constrained associated types remain parse gaps until their token context is verified.
+        "protocol Example { associatedtype T = Array<U> where T == Array<U> }",
+        "protocol Example { associatedtype T: Q = U where T == U }",
     ] {
         let source = format!(
             "import SwiftUI\n{declaration}\n\
@@ -547,15 +574,29 @@ fn leaves_malformed_type_declarations_diagnosable() {
         let facts = scan_source(&source);
         assert_eq!(facts.status, ScanStatus::Partial, "{declaration}");
         for diagnostics in [&discovered.diagnostics, &facts.diagnostics] {
+            let gaps: Vec<_> = diagnostics
+                .iter()
+                .filter(|gap| gap.code == "parse_failed")
+                .collect();
+            assert_eq!(gaps.len(), 1, "{declaration}: {diagnostics:?}");
             assert_eq!(
-                diagnostics
-                    .iter()
-                    .filter(|gap| gap.code == "parse_failed")
-                    .count(),
-                1,
+                gaps[0].location.as_ref().expect("parse gap location").line,
+                2,
                 "{declaration}: {diagnostics:?}"
             );
+            assert!(
+                diagnostics
+                    .iter()
+                    .all(|diagnostic| diagnostic.code == "parse_failed")
+            );
         }
+        assert_eq!(discovered.symbols(), vec!["After"]);
+        assert!(
+            facts
+                .usage_sites
+                .iter()
+                .any(|usage| { usage.symbol == "PrimaryButton" && usage.location.line == 3 })
+        );
     }
 }
 
@@ -601,12 +642,14 @@ struct After: View {
     assert_eq!(facts.status, ScanStatus::Partial);
     let discovered = discover_source(source);
     assert_eq!(discovered.symbols(), vec!["After"]);
+    let gaps: Vec<_> = discovered
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "parse_failed")
+        .collect();
+    assert_eq!(gaps.len(), 1);
     assert_eq!(
-        discovered.diagnostics[0]
-            .location
-            .as_ref()
-            .expect("directive location")
-            .line,
+        gaps[0].location.as_ref().expect("directive location").line,
         5
     );
 }

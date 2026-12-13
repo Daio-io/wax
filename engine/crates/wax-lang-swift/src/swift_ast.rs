@@ -16,6 +16,7 @@ pub(crate) struct ParsedSwiftFile {
     pub(crate) tree: tree_sitter::Tree,
     /// Original source text retained for extraction and diagnostics.
     pub(crate) source: String,
+    /// First conditional switch directive that could not be balanced; contributes to `parse_gap`.
     unbalanced_switch_directive: Option<tree_sitter::Point>,
 }
 
@@ -37,9 +38,7 @@ impl ParsedSwiftFile {
         Some(Diagnostic {
             severity: DiagnosticSeverity::Error,
             code: "parse_failed".to_owned(),
-            message: format!(
-                "tree-sitter reported syntax errors in {relative_file}; file scanned with gaps"
-            ),
+            message: format!("Swift syntax errors in {relative_file}; file scanned with gaps"),
             location: start.map(|start| SourceLocation {
                 file: relative_file.to_owned(),
                 line: u32::try_from(start.row.saturating_add(1)).unwrap_or(u32::MAX),
@@ -185,16 +184,19 @@ pub(crate) fn parse_swift_file_permissive(
     let tree = parser
         .parse(&normalized.bytes, None)
         .ok_or_else(|| ParseSwiftFileError::ParseFailed(path.to_path_buf()))?;
-    let (recovered, unbalanced_switch_directive) = if normalized.bytes.contains(&b'#') {
+    let recovery = if normalized.bytes.contains(&b'#') {
         recover_conditional_switches(parser, &tree, &normalized.bytes)
     } else {
-        (None, None)
+        crate::swift_recovery::SwitchRecovery {
+            tree: None,
+            unbalanced_directive: None,
+        }
     };
 
     Ok(ParsedSwiftFile {
-        tree: recovered.unwrap_or(tree),
+        tree: recovery.tree.unwrap_or(tree),
         source,
-        unbalanced_switch_directive,
+        unbalanced_switch_directive: recovery.unbalanced_directive,
     })
 }
 
