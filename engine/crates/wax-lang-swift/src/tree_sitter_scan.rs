@@ -16,8 +16,7 @@ use crate::component_detect::{
 };
 use crate::swift_ast::{
     ImportBindings, ParseSwiftFileError, collect_import_bindings, collect_swift_files, new_parser,
-    parse_swift_file_permissive, partial_tree_parse_diagnostic, token_root_is_shadowed,
-    tree_has_syntax_errors, unparseable_file_diagnostic,
+    parse_swift_file_permissive, token_root_is_shadowed, unparseable_file_diagnostic,
 };
 use wax_lang_api::{
     RegistryComponentIndex, RegistryTokenIndex, RootResolutionError, ScanConfig, TokenMatch,
@@ -1595,12 +1594,9 @@ pub fn scan_repository(
 
         match parse_swift_file_permissive(&mut parser, file_path) {
             Ok(parsed) => {
-                if tree_has_syntax_errors(&parsed.tree) {
+                if let Some(diagnostic) = parsed.parse_gap(&relative_file) {
                     parse_failures += 1;
-                    diagnostics.push(partial_tree_parse_diagnostic(
-                        parsed.tree.root_node(),
-                        &relative_file,
-                    ));
+                    diagnostics.push(diagnostic);
                 }
                 parsed_files.push((relative_file, parsed));
             }

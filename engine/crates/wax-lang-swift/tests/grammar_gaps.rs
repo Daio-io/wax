@@ -31,7 +31,9 @@ fn scan_source(source: &str) -> wax_contract::ScanFacts {
     fs::write(sources.join("Test.swift"), source).expect("write source");
     fs::write(
         tempdir.path().join("registry.json"),
-        r#"{"schema_version":1,"components":[{"id":"ds.primary-button","symbol":"PrimaryButton","targets":["swift"]}]}"#,
+        r#"{"schema_version":1,
+            "components":[{"id":"ds.primary-button","symbol":"PrimaryButton","targets":["swift"]}],
+            "tokens":[{"id":"color.primary","key":"Theme.primary","category":"color"}]}"#,
     )
     .expect("write registry");
 
@@ -46,7 +48,7 @@ fn scan_source(source: &str) -> wax_contract::ScanFacts {
         api_version: 1,
         language_id: "swift".try_into().expect("swift id"),
         repo_root: tempdir.path().to_string_lossy().into_owned(),
-        snapshot_id: "swift-unit-expression-recovery".to_owned(),
+        snapshot_id: "swift-grammar-gap-recovery".to_owned(),
         config,
     };
 
@@ -367,4 +369,287 @@ fn scan_recovers_available_preview_without_preview_adoption_or_location_shift() 
         usage.callee_origin == wax_contract::CalleeOrigin::Framework
             && usage.registry_symbol.is_none()
     }));
+}
+
+fn discover_source(source: &str) -> wax_lang_swift::DiscoverSymbolsResult {
+    let repo = tempfile::tempdir().expect("tempdir");
+    fs::create_dir(repo.path().join("Sources")).expect("sources");
+    fs::write(repo.path().join("Sources/Test.swift"), source).expect("write source");
+    SwiftLanguage::new()
+        .discover(&DiscoverRequest {
+            request_type: DiscoverRequestType::Discover,
+            api_version: 1,
+            language_id: "swift".try_into().expect("swift id"),
+            repo_root: repo.path().to_string_lossy().into_owned(),
+            roots: vec!["Sources".to_owned()],
+        })
+        .expect("discover")
+}
+
+fn assert_recovers_following_view(source: &str, line: u32) -> wax_contract::ScanFacts {
+    let discovered = discover_source(source);
+    assert!(
+        discovered.diagnostics.is_empty(),
+        "{:?}",
+        discovered.diagnostics
+    );
+    let facts = scan_source(source);
+    assert_eq!(
+        facts.status,
+        ScanStatus::Complete,
+        "{:?}",
+        facts.diagnostics
+    );
+    assert_eq!(discovered.symbols(), vec!["After"]);
+    let location = |line, column| SourceLocation {
+        file: "Sources/Test.swift".to_owned(),
+        line,
+        column: Some(column),
+        root_group: None,
+    };
+    assert_eq!(facts.local_components.len(), 1);
+    assert_eq!(facts.local_components[0].location, location(line, 8));
+    assert!(
+        facts.usage_sites.iter().any(|usage| {
+            usage.symbol == "PrimaryButton" && usage.location == location(line + 1, 27)
+        }),
+        "{:?}",
+        facts.usage_sites
+    );
+    facts
+}
+
+#[test]
+fn recovers_nil_literal_initializer_and_preserves_following_view_locations() {
+    let source = r#"import SwiftUI
+struct Empty: ExpressibleByNilLiteral {
+    init(nilLiteral: ()) {}
+}
+struct After: View {
+    var body: some View { PrimaryButton(title: "after") }
+}
+"#;
+    assert_recovers_following_view(source, 5);
+}
+
+#[test]
+fn recovers_associated_type_default_before_where_and_preserves_following_view_locations() {
+    let source = r#"import SwiftUI
+protocol Example {
+    associatedtype U
+    associatedtype T = U where T == U
+}
+struct After: View {
+    var body: some View { PrimaryButton(title: "after") }
+}
+"#;
+    assert_recovers_following_view(source, 6);
+}
+
+#[test]
+fn recovers_conditional_switch_and_keeps_every_case_usage() {
+    let source = r#"import SwiftUI
+func platform(_ value: Int) {
+    switch value {
+    #if os(macOS) && canImport(Theme.primary)
+    case 1: PrimaryButton(title: "mac", tint: Theme.primary)
+    #elseif os(iOS)
+    case 2: PrimaryButton(title: "iOS")
+    #else
+    case 3: PrimaryButton(title: "other")
+    #endif
+    default: break
+    }
+}
+struct After: View {
+    var body: some View { PrimaryButton(title: "after") }
+}
+"#;
+    let facts = assert_recovers_following_view(source, 14);
+    let locations: Vec<_> = facts
+        .usage_sites
+        .iter()
+        .map(|usage| {
+            (
+                usage.symbol.as_str(),
+                usage.location.line,
+                usage.location.column,
+            )
+        })
+        .collect();
+    assert_eq!(
+        locations,
+        vec![
+            ("PrimaryButton", 5, Some(13)),
+            ("PrimaryButton", 7, Some(13)),
+            ("PrimaryButton", 9, Some(13)),
+            ("PrimaryButton", 15, Some(27)),
+        ]
+    );
+    let token_locations: Vec<_> = facts
+        .token_sites
+        .iter()
+        .map(|site| {
+            (
+                site.token_id.as_str(),
+                site.location.line,
+                site.location.column,
+            )
+        })
+        .collect();
+    assert_eq!(token_locations, vec![("color.primary", 5, Some(47))]);
+}
+
+#[test]
+fn recovers_plain_conditional_switch_case_and_following_view_coordinates() {
+    let source = r#"import SwiftUI
+func platform(_ value: Int) {
+    switch value {
+    #if os(macOS)
+    case 1: PrimaryButton(title: "mac")
+    #endif
+    default: break
+    }
+}
+struct After: View {
+    var body: some View { PrimaryButton(title: "after") }
+}
+"#;
+    let facts = assert_recovers_following_view(source, 10);
+    assert_eq!(facts.usage_sites.len(), 2);
+    assert_eq!(facts.usage_sites[0].location.line, 5);
+    assert_eq!(facts.usage_sites[0].location.column, Some(13));
+    assert_eq!(facts.usage_sites[1].location.line, 11);
+    assert_eq!(facts.usage_sites[1].location.column, Some(27));
+}
+
+#[test]
+fn diagnoses_unbalanced_conditional_switch_case_even_after_an_unconditional_case() {
+    let source = r#"import SwiftUI
+func platform(_ value: Int) {
+    switch value {
+    case 0: break
+    #if os(macOS)
+    case 1: PrimaryButton(title: "mac")
+    }
+}
+
+struct After: View {
+    var body: some View { PrimaryButton(title: "after") }
+}
+"#;
+    let facts = scan_source(source);
+    assert_eq!(facts.status, ScanStatus::Partial);
+    let discovered = discover_source(source);
+    for diagnostics in [&facts.diagnostics, &discovered.diagnostics] {
+        let gaps: Vec<_> = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "parse_failed")
+            .collect();
+        assert_eq!(gaps.len(), 1, "{diagnostics:?}");
+        assert_eq!(
+            gaps[0].location.as_ref().expect("directive location").line,
+            5
+        );
+    }
+    assert_eq!(discovered.symbols(), vec!["After"]);
+}
+
+#[test]
+fn leaves_malformed_type_declarations_diagnosable() {
+    for declaration in [
+        "struct Empty { init(nilLiteral: (,)) {} }",
+        "protocol Example { associatedtype T = where T == U }",
+        "protocol Example { associatedtype T = U where T == }",
+        // Recovery deliberately covers a single-word default only; generic defaults and
+        // constrained associated types remain parse gaps until their token context is verified.
+        "protocol Example { associatedtype T = Array<U> where T == Array<U> }",
+        "protocol Example { associatedtype T: Q = U where T == U }",
+    ] {
+        let source = format!(
+            "import SwiftUI\n{declaration}\n\
+             struct After: View {{ var body: some View {{ PrimaryButton(title: \"after\") }} }}\n"
+        );
+        let discovered = discover_source(&source);
+        let facts = scan_source(&source);
+        assert_eq!(facts.status, ScanStatus::Partial, "{declaration}");
+        for diagnostics in [&discovered.diagnostics, &facts.diagnostics] {
+            let gaps: Vec<_> = diagnostics
+                .iter()
+                .filter(|gap| gap.code == "parse_failed")
+                .collect();
+            assert_eq!(gaps.len(), 1, "{declaration}: {diagnostics:?}");
+            assert_eq!(
+                gaps[0].location.as_ref().expect("parse gap location").line,
+                2,
+                "{declaration}: {diagnostics:?}"
+            );
+            assert!(
+                diagnostics
+                    .iter()
+                    .all(|diagnostic| diagnostic.code == "parse_failed")
+            );
+        }
+        assert_eq!(discovered.symbols(), vec!["After"]);
+        assert!(
+            facts
+                .usage_sites
+                .iter()
+                .any(|usage| { usage.symbol == "PrimaryButton" && usage.location.line == 3 })
+        );
+    }
+}
+
+#[test]
+fn leaves_directives_inside_a_case_body_unmasked() {
+    let source = r#"import SwiftUI
+func platform(_ value: Int) {
+    switch value {
+    #if os(macOS)
+    case 1:
+    #endif
+        PrimaryButton(title: "not wholly inside the branch")
+    default: break
+    }
+}
+"#;
+    let facts = scan_source(source);
+    assert_eq!(facts.status, ScanStatus::Partial);
+    assert!(
+        discover_source(source)
+            .diagnostics
+            .iter()
+            .any(|gap| gap.code == "parse_failed")
+    );
+}
+
+#[test]
+fn diagnoses_case_directive_closed_outside_its_switch() {
+    let source = r#"import SwiftUI
+func platform(_ value: Int) {
+    switch value {
+    case 0: break
+    #if os(macOS)
+    case 1: PrimaryButton(title: "mac")
+    }
+    #endif
+}
+struct After: View {
+    var body: some View { PrimaryButton(title: "after") }
+}
+"#;
+    let facts = scan_source(source);
+    assert_eq!(facts.status, ScanStatus::Partial);
+    let discovered = discover_source(source);
+    assert_eq!(discovered.symbols(), vec!["After"]);
+    let gaps: Vec<_> = discovered
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "parse_failed")
+        .collect();
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(
+        gaps[0].location.as_ref().expect("directive location").line,
+        5
+    );
 }

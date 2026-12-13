@@ -1396,3 +1396,59 @@ fn prefers_swift_enum_in_the_same_module_over_an_import() -> io::Result<()> {
     assert_eq!(parameter.package, None);
     Ok(())
 }
+
+#[test]
+fn rich_discovery_preserves_nil_literal_initializer_source_spans() -> io::Result<()> {
+    let repo = tempfile::tempdir()?;
+    fs::create_dir(repo.path().join("Sources"))?;
+    fs::write(
+        repo.path().join("Sources/LiteralView.swift"),
+        concat!(
+            "import SwiftUI\r\n",
+            "public struct LiteralView: View, ExpressibleByNilLiteral {\r\n",
+            "    public init(nilLiteral: (\r\n",
+            "        /* unit = empty ( */\r\n",
+            "    )) {}\r\n",
+            "    public var body: some View { Text(\"literal\") }\r\n",
+            "}\r\n",
+        ),
+    )?;
+    let result = discover_registry_details(&DiscoverRegistryRequest {
+        api_version: WIRE_API_VERSION,
+        language_id: "swift".try_into().expect("swift id"),
+        repo_root: repo.path().to_string_lossy().into_owned(),
+        roots: vec!["Sources".to_owned()],
+        registry: serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "components": [{"id": "literal", "symbol": "LiteralView"}]
+        }))
+        .expect("registry"),
+    })
+    .expect("discover literal view");
+
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    let details = result.document.components[0]
+        .details
+        .as_ref()
+        .expect("details");
+    let evidence = details.source_evidence.as_ref().expect("source evidence");
+    assert_eq!(evidence.path, "Sources/LiteralView.swift");
+    assert_eq!((evidence.start_line, evidence.end_line), (Some(2), Some(7)));
+    let signature = details.signature.as_ref().expect("initializer signature");
+    assert_eq!(
+        signature.type_text.as_deref(),
+        Some("public init(nilLiteral: (\r\n        /* unit = empty ( */\r\n    ))")
+    );
+    assert_eq!(signature.parameters.len(), 1);
+    let param = &signature.parameters[0];
+    assert_eq!(param.name, "nilLiteral");
+    assert_eq!(
+        param.type_text.as_deref(),
+        Some("(\r\n        /* unit = empty ( */\r\n    )")
+    );
+    assert_eq!(param.required, Some(true));
+    assert_eq!(param.default, None);
+    assert_eq!(param.type_kind, None);
+    assert_eq!(param.package, None);
+    Ok(())
+}
