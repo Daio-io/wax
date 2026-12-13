@@ -74,6 +74,7 @@ fn discover_registry_details_extracts_direct_component_api_facts() {
                         "type_text": "Bool",
                         "type_kind": "boolean",
                         "description": "Whether the button ignores interaction.",
+                        "package": "SwiftUI",
                         "required": true
                     }
                 ]
@@ -1500,7 +1501,7 @@ fn rich_discovery_preserves_nil_literal_initializer_source_spans() -> io::Result
     assert_eq!(param.required, Some(true));
     assert_eq!(param.default, None);
     assert_eq!(param.type_kind, None);
-    assert_eq!(param.package, None);
+    assert_eq!(param.package.as_deref(), Some("SwiftUI"));
     Ok(())
 }
 
