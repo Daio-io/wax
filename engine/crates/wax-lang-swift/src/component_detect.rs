@@ -61,23 +61,26 @@ fn component_from_type_declaration(
     source: &[u8],
     discovery_visibility: bool,
 ) -> Option<DetectedComponent> {
+    if !type_inherits_view(node, source) || !type_has_view_body(node, source) {
+        return None;
+    }
+    component_from_struct(node, source, discovery_visibility)
+}
+
+/// Records a struct whose SwiftUI conformance has already been established.
+pub(crate) fn component_from_struct(
+    node: tree_sitter::Node<'_>,
+    source: &[u8],
+    discovery_visibility: bool,
+) -> Option<DetectedComponent> {
     if discovery_visibility && is_private_for_discovery(node, source) {
         return None;
     }
-
     let name_node = node.child_by_field_name("name")?;
     let name = type_declaration_name(name_node, source)?;
     if !is_pascal_case(&name) {
         return None;
     }
-
-    if !type_inherits_view(node, source) {
-        return None;
-    }
-    if !type_has_view_body(node, source) {
-        return None;
-    }
-
     let (line, column) = component_position(name_node);
     Some(DetectedComponent {
         symbol: name,
@@ -115,7 +118,7 @@ fn component_from_function_declaration(
     })
 }
 
-fn is_private_for_discovery(node: tree_sitter::Node<'_>, source: &[u8]) -> bool {
+pub(crate) fn is_private_for_discovery(node: tree_sitter::Node<'_>, source: &[u8]) -> bool {
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         if child.kind() != "modifiers" {

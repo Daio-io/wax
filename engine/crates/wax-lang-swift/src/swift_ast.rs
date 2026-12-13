@@ -420,7 +420,7 @@ pub(crate) fn collect_import_bindings(
     bindings
 }
 
-fn import_module_from_declaration(
+pub(crate) fn import_module_from_declaration(
     import_node: tree_sitter::Node<'_>,
     source: &[u8],
 ) -> Option<String> {
