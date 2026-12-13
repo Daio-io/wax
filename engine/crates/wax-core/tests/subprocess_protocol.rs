@@ -646,6 +646,7 @@ fn sample_registry_request() -> DiscoverRegistryRequest {
                 id: "button".to_owned(),
                 symbol: "Button".to_owned(),
                 package: None,
+                react_default_imports: Vec::new(),
                 aliases: Vec::new(),
                 metadata: None,
                 details: None,

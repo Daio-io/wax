@@ -134,6 +134,13 @@ pub struct RegistryComponent {
     /// Optional package or module identity for resolution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package: Option<String>,
+    /// Exact npm subpaths whose React default export is this component.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_react_default_imports"
+    )]
+    pub react_default_imports: Vec<String>,
     /// Exact source-facing aliases for the same component.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
@@ -146,6 +153,80 @@ pub struct RegistryComponent {
     /// Unknown entry fields preserved across round trips.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+fn deserialize_react_default_imports<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Vec::deserialize(deserializer)
+        .map_err(|error| serde::de::Error::custom(format!("react_default_imports: {error}")))
+}
+
+/// Validates React default import bindings and maps each subpath to its component index.
+///
+/// Pass each component's declared package and bindings in document order.
+///
+/// # Errors
+///
+/// Returns a contract violation for invalid, mismatched, or duplicate bindings.
+pub fn react_default_import_owners<'a>(
+    components: impl IntoIterator<Item = (Option<&'a str>, &'a [String])>,
+) -> Result<BTreeMap<&'a str, usize>, RegistryError> {
+    let mut owners = BTreeMap::new();
+    for (index, (package, bindings)) in components.into_iter().enumerate() {
+        for (binding_index, specifier) in bindings.iter().enumerate() {
+            let invalid = |message| RegistryError::ContractViolation {
+                field: format!("components[{index}].react_default_imports[{binding_index}]"),
+                message,
+            };
+            let root = react_default_import_package(specifier).ok_or_else(|| {
+                invalid(format!(
+                    "expected an exact npm subpath specifier, got `{specifier}`"
+                ))
+            })?;
+            if package != Some(root) {
+                return Err(invalid(format!("requires component package `{root}`")));
+            }
+            if let Some(previous) = owners.insert(specifier.as_str(), index) {
+                return Err(invalid(format!(
+                    "duplicate default import `{specifier}` already declared by components[{previous}]"
+                )));
+            }
+        }
+    }
+    Ok(owners)
+}
+
+fn react_default_import_package(specifier: &str) -> Option<&str> {
+    let (first, remainder) = specifier.split_once('/')?;
+    let (package, name, subpath) = if let Some(scope) = first.strip_prefix('@') {
+        if !is_npm_package_segment(scope) {
+            return None;
+        }
+        let (name, subpath) = remainder.split_once('/')?;
+        (&specifier[..first.len() + 1 + name.len()], name, subpath)
+    } else {
+        (first, first, remainder)
+    };
+    (is_npm_package_segment(name)
+        && subpath.split('/').all(|segment| {
+            !matches!(segment, "" | "." | "..")
+                && segment.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'~' | b'-')
+                })
+        }))
+    .then_some(package)
+}
+
+fn is_npm_package_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && !segment.starts_with(['.', '_'])
+        && segment.bytes().all(|byte| {
+            byte.is_ascii_lowercase()
+                || byte.is_ascii_digit()
+                || matches!(byte, b'.' | b'_' | b'~' | b'-')
+        })
 }
 
 fn deserialize_registry_token_category<'de, D>(deserializer: D) -> Result<TokenCategory, D::Error>
@@ -472,6 +553,13 @@ impl RegistryDocument {
                 supported: REGISTRY_SCHEMA_VERSION,
             });
         }
+
+        react_default_import_owners(self.components.iter().map(|component| {
+            (
+                component.package.as_deref(),
+                component.react_default_imports.as_slice(),
+            )
+        }))?;
 
         let mut component_ids = BTreeSet::new();
         for (index, component) in self.components.iter().enumerate() {

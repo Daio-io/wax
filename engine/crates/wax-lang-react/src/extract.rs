@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use swc_common::{Span, Spanned};
 use swc_ecma_ast::{
     AssignTarget, BlockStmt, BlockStmtOrExpr, Callee, Class, ClassMember, Decl, DefaultDecl,
-    ExportSpecifier, Expr, ForHead, Function, JSXAttrOrSpread, JSXAttrValue, JSXElement,
-    JSXElementChild, JSXElementName, JSXExpr, JSXFragment, JSXMemberExpr, JSXObject, Key,
-    MemberProp, ModuleDecl, ModuleItem, Pat, Prop, PropName, PropOrSpread, SimpleAssignTarget,
+    ExportSpecifier, Expr, ForHead, Function, Id, ImportSpecifier, JSXAttrOrSpread, JSXAttrValue,
+    JSXElement, JSXElementChild, JSXElementName, JSXExpr, JSXFragment, JSXMemberExpr, JSXObject,
+    Key, MemberProp, ModuleDecl, ModuleItem, Pat, Prop, PropName, PropOrSpread, SimpleAssignTarget,
     Stmt, VarDecl, VarDeclOrExpr, VarDeclarator,
 };
 use wax_contract::{
@@ -28,7 +28,9 @@ use crate::config::ReactScanConfig;
 use crate::discover::{
     ReactWrapperCallees, is_base_ui_package, react_wrapper_callees, resolve_react_bindings,
 };
-use crate::module_graph::{ImportedSymbol, ReactModuleGraph, ResolvedSymbol};
+use crate::module_graph::{
+    ImportedSymbol, ReactModuleGraph, ResolvedSymbol, configured_package_for_specifier,
+};
 use crate::registry::ReactRegistryIndex;
 use crate::style_extract::collect_hardcoded_style_sites;
 use crate::swc_parse::ParsedReactModule;
@@ -267,8 +269,33 @@ pub fn collect_usage_sites(
         if module_graph.owning_package(&parsed.file).is_some() {
             continue;
         }
+        let resolved_module = parsed.module.body.iter().any(|item| {
+            matches!(item, ModuleItem::ModuleDecl(ModuleDecl::Import(import))
+                if !import.type_only && import.src.value.as_str().is_some_and(|source|
+                    registry.default_imports.contains_key(source))
+                && import.specifiers.iter().any(|specifier| matches!(specifier, ImportSpecifier::Default(_))))
+        }).then(|| {
+            let mut module = parsed.module.clone();
+            resolve_react_bindings(&mut module);
+            module
+        });
+        let default_bindings: BTreeSet<_> = resolved_module
+            .iter()
+            .flat_map(|module| &module.body)
+            .filter_map(|item| match item {
+                ModuleItem::ModuleDecl(ModuleDecl::Import(import)) if !import.type_only => {
+                    Some(import)
+                }
+                _ => None,
+            })
+            .flat_map(|import| &import.specifiers)
+            .filter_map(|specifier| match specifier {
+                ImportSpecifier::Default(default) => Some(default.local.to_id()),
+                _ => None,
+            })
+            .collect();
         let mut candidates = Vec::new();
-        for item in &parsed.module.body {
+        for item in &resolved_module.as_ref().unwrap_or(&parsed.module).body {
             collect_jsx_usage_candidates_from_module_item(parsed, item, &mut candidates);
         }
 
@@ -338,9 +365,14 @@ pub fn collect_usage_sites(
                     local_definition_id: Some(local.id.clone()),
                     parent,
                 });
-            } else if let Some(classified) =
-                classify_jsx_usage(parsed, module_graph, config, registry, candidate)
-            {
+            } else if let Some(classified) = classify_jsx_usage(
+                parsed,
+                module_graph,
+                config,
+                registry,
+                candidate,
+                &default_bindings,
+            ) {
                 extraction.usage_sites.push(UsageSite {
                     id: usage_site_id(&location, &candidate.symbol),
                     location,
@@ -396,6 +428,7 @@ pub fn collect_usage_sites(
 struct JsxUsageCandidate {
     symbol: String,
     binding_name: String,
+    bare_binding: Option<Id>,
     span: Span,
     shadowed: bool,
     parent_component: Option<(String, Span)>,
@@ -853,6 +886,10 @@ fn collect_jsx_usage_candidates_from_jsx_element(
         candidates.push(JsxUsageCandidate {
             symbol,
             binding_name,
+            bare_binding: match &element.opening.name {
+                JSXElementName::Ident(ident) => Some(ident.to_id()),
+                _ => None,
+            },
             span: element.opening.span,
             shadowed,
             parent_component: state.parent_stack.last().cloned(),
@@ -1220,6 +1257,7 @@ fn classify_jsx_usage(
     config: &ReactScanConfig,
     registry: &ReactRegistryIndex,
     candidate: &JsxUsageCandidate,
+    default_bindings: &BTreeSet<Id>,
 ) -> Option<ClassifiedJsxUsage> {
     let import = module_graph.import_binding(&parsed.file, &candidate.binding_name);
     let resolved = module_graph.resolve_import(&parsed.file, &candidate.binding_name);
@@ -1245,7 +1283,22 @@ fn classify_jsx_usage(
         });
     let observed_path = import
         .filter(|binding| is_external || binding.imported_symbol != ImportedSymbol::Default)
-        .and_then(|binding| imported_jsx_path(candidate, &binding.imported_symbol));
+        .and_then(|binding| {
+            if is_external
+                && binding.imported_symbol == ImportedSymbol::Default
+                && candidate
+                    .bare_binding
+                    .as_ref()
+                    .is_some_and(|id| default_bindings.contains(id))
+                && !module_graph.is_path_alias(&binding.source_specifier)
+                && configured_package_for_specifier(&binding.source_specifier, &config.packages)
+                    .is_none()
+                && let Some(symbol) = registry.default_imports.get(&binding.source_specifier)
+            {
+                return Some(Cow::Borrowed(symbol.as_str()));
+            }
+            imported_jsx_path(candidate, &binding.imported_symbol)
+        });
     let written_names = [candidate.symbol.as_str(), candidate.binding_name.as_str()];
     let name = if is_external {
         observed_path
@@ -2559,6 +2612,7 @@ mod tests {
 
     fn registry_with_components(components: &[serde_json::Value]) -> ReactRegistryIndex {
         ReactRegistryIndex {
+            default_imports: Default::default(),
             css_tokens: Default::default(),
             components: wax_lang_api::RegistryComponentIndex::from_json(
                 &serde_json::json!({"components": components}),
@@ -2579,6 +2633,7 @@ mod tests {
         }];
         let token_index = wax_lang_api::token_index(&tokens).expect("token index");
         ReactRegistryIndex {
+            default_imports: Default::default(),
             css_tokens: Default::default(),
             components: Default::default(),
             design_system_tokens: tokens,

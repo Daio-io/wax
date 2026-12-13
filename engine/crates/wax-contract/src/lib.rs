@@ -33,8 +33,8 @@ pub use registry::{
     RegistryExtractionStatus, RegistryFieldGap, RegistryMetadata, RegistryParameter,
     RegistryParameterTypeKind, RegistrySignature, RegistrySourceAssociation,
     RegistrySourceEvidence, RegistrySourceKind, RegistryToken, SwiftModuleExport,
-    SwiftModuleExports, css_custom_property_from_key, is_css_custom_property, registry_from_json,
-    registry_to_json, validate_css_variant_links,
+    SwiftModuleExports, css_custom_property_from_key, is_css_custom_property,
+    react_default_import_owners, registry_from_json, registry_to_json, validate_css_variant_links,
 };
 pub use registry_lookup::{
     REGISTRY_LOOKUP_SCHEMA_VERSION, RegistryDetailResponse, RegistryEntryKind, RegistryLookupError,

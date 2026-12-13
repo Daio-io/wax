@@ -596,3 +596,130 @@ fn scans_tailwind_arbitrary_aspect_ratios() {
         ]
     );
 }
+
+#[test]
+fn exact_default_subpath_imports_resolve_to_the_same_components_as_named_imports() {
+    let mut registry = serde_json::json!({
+        "schema_version": 1,
+        "components": [
+            {"id": "mui.button", "symbol": "Button", "package": "@mui/material",
+             "react_default_imports": ["@mui/material/Button"]},
+            {"id": "mui.grid", "symbol": "Grid", "package": "@mui/material",
+             "react_default_imports": ["@mui/material/Grid"]},
+            {"id": "other.button", "symbol": "Button", "package": "other-ui"}
+        ]
+    });
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::create_dir(root.join("design-system")).unwrap();
+    std::fs::write(
+        root.join("design-system/registry.json"),
+        registry.to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/Screen.tsx"),
+        r#"import { Button, Grid } from '@mui/material';
+import SaveButton from '@mui/material/Button';
+import Layout from '@mui/material/Grid';
+import ForeignButton from 'other-ui/Button';
+import Unrelated from '@mui/material/internal/Button';
+export function Shadow(SaveButton: React.ComponentType) { return <SaveButton />; }
+export function HoistedShadow() {
+  if (Math.random()) { var Layout = () => <div />; }
+  return <Layout />;
+}
+export const Screen = () => <>
+  <Button /><SaveButton /><Grid /><Layout />
+  <ForeignButton /><Unrelated /><SaveButton.Icon />
+</>;
+"#,
+    )
+    .unwrap();
+    let mut request = scan_request(root, "react-default-subpaths");
+    let facts = ReactLanguage::new().scan(&request).unwrap();
+    assert_eq!(
+        resolved_components(&facts),
+        [
+            (
+                "Button",
+                "ds.@mui/material#Button",
+                Some("@mui/material#Button")
+            ),
+            (
+                "SaveButton",
+                "ds.@mui/material#Button",
+                Some("@mui/material#Button")
+            ),
+            ("Grid", "ds.Grid", Some("@mui/material#Grid")),
+            ("Layout", "ds.Grid", Some("@mui/material#Grid")),
+        ]
+    );
+
+    std::fs::write(
+        root.join("src/LocalButton.tsx"),
+        "export default function LocalButton() { return <button />; }",
+    )
+    .unwrap();
+    request.config.insert(
+        "aliases".into(),
+        serde_json::json!({"@mui/material/Button": ["src/LocalButton.tsx"]}),
+    );
+    let local = ReactLanguage::new().scan(&request).unwrap();
+    assert!(local.usage_sites.iter().any(|site| {
+        site.symbol == "SaveButton" && site.match_status == wax_contract::MatchStatus::Local
+    }));
+    assert!(
+        !resolved_components(&local)
+            .iter()
+            .any(|site| site.0 == "SaveButton")
+    );
+
+    for component in registry["components"].as_array_mut().unwrap() {
+        component
+            .as_object_mut()
+            .unwrap()
+            .remove("react_default_imports");
+    }
+    std::fs::write(
+        root.join("design-system/registry.json"),
+        registry.to_string(),
+    )
+    .unwrap();
+    request.config.remove("aliases");
+    let legacy = ReactLanguage::new().scan(&request).unwrap();
+    assert_eq!(
+        resolved_components(&legacy),
+        [
+            (
+                "Button",
+                "ds.@mui/material#Button",
+                Some("@mui/material#Button")
+            ),
+            ("Grid", "ds.Grid", Some("@mui/material#Grid")),
+        ]
+    );
+}
+
+fn resolved_components(facts: &ScanFacts) -> Vec<(&str, &str, Option<&str>)> {
+    facts
+        .usage_sites
+        .iter()
+        .filter(|site| site.match_status == wax_contract::MatchStatus::Resolved)
+        .map(|site| {
+            let component = facts
+                .design_system_components
+                .iter()
+                .find(|component| {
+                    Some(component.registry_symbol.as_str()) == site.registry_symbol.as_deref()
+                })
+                .unwrap();
+            (
+                site.symbol.as_str(),
+                component.id.as_str(),
+                site.qualified_symbol.as_deref(),
+            )
+        })
+        .collect()
+}

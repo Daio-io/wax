@@ -258,6 +258,7 @@ mod tests {
         }];
         let index = token_index(&tokens).unwrap();
         ReactRegistryIndex {
+            default_imports: Default::default(),
             css_tokens: Default::default(),
             components: Default::default(),
             design_system_tokens: tokens,
