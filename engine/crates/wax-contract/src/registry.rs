@@ -160,22 +160,23 @@ where
     D: Deserializer<'de>,
 {
     Vec::deserialize(deserializer)
-        .map_err(|error| serde::de::Error::custom(format!("react_default_imports: {error}")))
+        .map_err(|error| serde::de::Error::custom(format!("react_default_imports[0]: {error}")))
 }
 
 /// Validates React default import bindings and maps each subpath to its component index.
 ///
-/// Pass each component's declared package and bindings in document order.
+/// Accepts the complete component slice so reported indexes always refer to the
+/// original registry document.
 ///
 /// # Errors
 ///
 /// Returns a contract violation for invalid, mismatched, or duplicate bindings.
-pub fn react_default_import_owners<'a>(
-    components: impl IntoIterator<Item = (Option<&'a str>, &'a [String])>,
-) -> Result<BTreeMap<&'a str, usize>, RegistryError> {
+pub fn react_default_import_owners(
+    components: &[RegistryComponent],
+) -> Result<BTreeMap<&str, usize>, RegistryError> {
     let mut owners = BTreeMap::new();
-    for (index, (package, bindings)) in components.into_iter().enumerate() {
-        for (binding_index, specifier) in bindings.iter().enumerate() {
+    for (index, component) in components.iter().enumerate() {
+        for (binding_index, specifier) in component.react_default_imports.iter().enumerate() {
             let invalid = |message| RegistryError::ContractViolation {
                 field: format!("components[{index}].react_default_imports[{binding_index}]"),
                 message,
@@ -185,7 +186,7 @@ pub fn react_default_import_owners<'a>(
                     "expected an exact npm subpath specifier, got `{specifier}`"
                 ))
             })?;
-            if package != Some(root) {
+            if component.package.as_deref() != Some(root) {
                 return Err(invalid(format!("requires component package `{root}`")));
             }
             if let Some(previous) = owners.insert(specifier.as_str(), index) {
@@ -554,12 +555,7 @@ impl RegistryDocument {
             });
         }
 
-        react_default_import_owners(self.components.iter().map(|component| {
-            (
-                component.package.as_deref(),
-                component.react_default_imports.as_slice(),
-            )
-        }))?;
+        react_default_import_owners(&self.components)?;
 
         let mut component_ids = BTreeSet::new();
         for (index, component) in self.components.iter().enumerate() {

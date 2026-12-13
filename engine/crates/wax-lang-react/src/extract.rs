@@ -269,12 +269,13 @@ pub fn collect_usage_sites(
         if module_graph.owning_package(&parsed.file).is_some() {
             continue;
         }
-        let resolved_module = parsed.module.body.iter().any(|item| {
+        let has_listed_default_import = parsed.module.body.iter().any(|item| {
             matches!(item, ModuleItem::ModuleDecl(ModuleDecl::Import(import))
                 if !import.type_only && import.src.value.as_str().is_some_and(|source|
                     registry.default_imports.contains_key(source))
                 && import.specifiers.iter().any(|specifier| matches!(specifier, ImportSpecifier::Default(_))))
-        }).then(|| {
+        });
+        let resolved_module = has_listed_default_import.then(|| {
             let mut module = parsed.module.clone();
             resolve_react_bindings(&mut module);
             module
@@ -283,9 +284,12 @@ pub fn collect_usage_sites(
             .iter()
             .flat_map(|module| &module.body)
             .filter_map(|item| match item {
-                ModuleItem::ModuleDecl(ModuleDecl::Import(import)) if !import.type_only => {
-                    Some(import)
-                }
+                ModuleItem::ModuleDecl(ModuleDecl::Import(import)) if !import.type_only => import
+                    .src
+                    .value
+                    .as_str()
+                    .filter(|source| registry.default_imports.contains_key(*source))
+                    .map(|_| import),
                 _ => None,
             })
             .flat_map(|import| &import.specifiers)

@@ -5,7 +5,9 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use wax_contract::{DesignSystemToken, css_custom_property_from_key, react_default_import_owners};
+use wax_contract::{
+    DesignSystemToken, RegistryComponent, css_custom_property_from_key, react_default_import_owners,
+};
 use wax_lang_api::{
     RegistryComponentIndex, RegistryTokenIndex, TokenMatch, registry_token_index,
     scan_registry_components,
@@ -36,7 +38,7 @@ pub enum RegistryErrorKind {
 }
 
 /// Errors while loading the React registry.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct RegistryError {
     kind: RegistryErrorKind,
     reason: String,
@@ -54,6 +56,15 @@ impl RegistryError {
         Self {
             kind: RegistryErrorKind::Invalid,
             reason: reason.into(),
+        }
+    }
+
+    fn contract(error: wax_contract::RegistryError) -> Self {
+        match error {
+            wax_contract::RegistryError::ContractViolation { field, message } => {
+                Self::invalid(format!("invalid registry contract at {field}: {message}"))
+            }
+            other => Self::invalid(other.to_string()),
         }
     }
 
@@ -122,38 +133,19 @@ pub fn load_react_registry(path: &Path) -> Result<ReactRegistryIndex, RegistryEr
 fn index_default_imports(
     components: &[serde_json::Value],
 ) -> Result<BTreeMap<String, String>, RegistryError> {
-    let bindings: Vec<Vec<String>> = components
+    let typed_components: Vec<RegistryComponent> = components
         .iter()
         .enumerate()
         .map(|(index, component)| {
-            component.get("react_default_imports").map_or_else(
-                || Ok(Vec::new()),
-                |value| {
-                    serde_json::from_value(value.clone()).map_err(|error| {
-                        RegistryError::invalid(format!(
-                            "components[{index}].react_default_imports: {error}"
-                        ))
-                    })
-                },
-            )
+            serde_json::from_value(component.clone())
+                .map_err(|error| RegistryError::invalid(format!("components[{index}].{error}")))
         })
         .collect::<Result<_, _>>()?;
-    let owners = react_default_import_owners(
-        components
-            .iter()
-            .zip(&bindings)
-            .map(|(component, bindings)| (component["package"].as_str(), bindings.as_slice())),
-    )
-    .map_err(|error| RegistryError::invalid(error.to_string()))?;
+    let owners = react_default_import_owners(&typed_components).map_err(RegistryError::contract)?;
     // The component index validates each symbol before scan extraction.
     Ok(owners
         .into_iter()
-        .filter_map(|(specifier, index)| {
-            Some((
-                specifier.to_owned(),
-                components[index]["symbol"].as_str()?.to_owned(),
-            ))
-        })
+        .map(|(specifier, index)| (specifier.to_owned(), typed_components[index].symbol.clone()))
         .collect())
 }
 

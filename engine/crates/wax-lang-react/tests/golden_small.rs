@@ -110,6 +110,56 @@ fn scan_status_is_complete_when_configured() {
     );
 }
 
+#[test]
+fn scan_rejects_invalid_react_default_import_metadata_with_field_path() {
+    let fixture = tempfile::tempdir().unwrap();
+    std::fs::create_dir(fixture.path().join("src")).unwrap();
+    std::fs::create_dir(fixture.path().join("design-system")).unwrap();
+    std::fs::write(
+        fixture.path().join("design-system/registry.json"),
+        r#"{"schema_version":1,"components":[{"id":"button","symbol":"Button","package":"@mui/material","react_default_imports":"@mui/material/Button"}]}"#,
+    )
+    .unwrap();
+    let request = scan_request(fixture.path(), "snap-invalid-default-import-metadata");
+
+    let error = ReactLanguage::new().scan(&request).unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .contains("components[0].react_default_imports[0]"),
+        "got: {error}"
+    );
+}
+
+#[test]
+fn scan_rejects_mismatched_and_duplicate_react_default_import_bindings() {
+    for (components, expected_field) in [
+        (
+            r#"[{"id":"button","symbol":"Button","package":"@mui/other","react_default_imports":["@mui/material/Button"]}]"#,
+            "components[0].react_default_imports[0]",
+        ),
+        (
+            r#"[{"id":"button","symbol":"Button","package":"@mui/material","react_default_imports":["@mui/material/Button","@mui/material/Button"]}]"#,
+            "components[0].react_default_imports[1]",
+        ),
+    ] {
+        let fixture = tempfile::tempdir().unwrap();
+        std::fs::create_dir(fixture.path().join("src")).unwrap();
+        std::fs::create_dir(fixture.path().join("design-system")).unwrap();
+        std::fs::write(
+            fixture.path().join("design-system/registry.json"),
+            format!(r#"{{"schema_version":1,"components":{components}}}"#),
+        )
+        .unwrap();
+        let request = scan_request(fixture.path(), "snap-invalid-default-import-binding");
+
+        let error = ReactLanguage::new().scan(&request).unwrap_err();
+
+        assert!(error.to_string().contains(expected_field), "got: {error}");
+    }
+}
+
 fn assert_style_context(
     facts: &ScanFacts,
     category: TokenCategory,
