@@ -293,7 +293,10 @@ mod tests {
 
         let err = load_react_registry(fixture.path()).expect_err("non-string symbol should fail");
         assert_eq!(err.kind(), RegistryErrorKind::Invalid);
-        assert!(err.reason().contains("missing symbol"));
+        assert!(
+            err.reason()
+                .contains("invalid type: integer `42`, expected a string")
+        );
     }
 
     #[test]
