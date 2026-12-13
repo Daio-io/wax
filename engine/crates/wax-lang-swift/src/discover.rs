@@ -9,7 +9,7 @@ use wax_lang_api::{DiscoveredRegistrySymbol, swift_module_from_source_path};
 use crate::component_detect::collect_component_declarations;
 use crate::swift_ast::{
     ParseSwiftFileError, collect_swift_files, new_parser, parse_swift_file_permissive,
-    partial_tree_parse_diagnostic, tree_has_syntax_errors, unparseable_file_diagnostic,
+    unparseable_file_diagnostic,
 };
 
 /// Result of discovering SwiftUI registry symbols from source roots.
@@ -119,13 +119,8 @@ pub fn discover_registry_symbols(
                         package.clone(),
                     );
                 }
-                if tree_has_syntax_errors(&parsed.tree) {
-                    let relative_file = repo_relative_path(parse_root, &file_path);
-                    diagnostics.push(partial_tree_parse_diagnostic(
-                        parsed.tree.root_node(),
-                        &relative_file,
-                    ));
-                }
+                let relative_file = repo_relative_path(parse_root, &file_path);
+                diagnostics.extend(parsed.parse_gap(&relative_file));
             }
             Err(ParseSwiftFileError::ParseFailed(_)) => {
                 let relative_file = repo_relative_path(parse_root, &file_path);

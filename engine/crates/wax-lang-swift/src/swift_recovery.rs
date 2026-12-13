@@ -1,5 +1,7 @@
 //! Byte-preserving recovery for Swift syntax unsupported by the bundled grammar.
 
+use tree_sitter::{Node, Parser, Point, Tree};
+
 /// A Swift source buffer with recoverable syntax masked for tree-sitter.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct NormalizedSwiftSource {
@@ -34,6 +36,23 @@ pub(crate) fn normalize_swift_source(source: &[u8]) -> NormalizedSwiftSource {
             }
         }
 
+        if let Some((opening, end)) = nil_literal_unit_type(source, index, previous_significant) {
+            // End the placeholder at the original type's last byte so the
+            // parameter node still spans the full spelling in the original source.
+            bytes[opening] = b' ';
+            bytes[end - 1] = b'T';
+            index = end;
+            continue;
+        }
+
+        if let Some((equals, end)) = associated_type_default(source, index) {
+            // The grammar accepts a where clause before a default. Keep the
+            // constraint visible to the parser and omit the redundant default.
+            mask_non_newline_bytes(&mut bytes, equals, end);
+            index = end;
+            continue;
+        }
+
         if source.get(index) == Some(&b'(')
             && let Some(end) = unit_expression_end(source, index)
             && can_recover_unit_expression(source, index, end, previous_significant)
@@ -56,6 +75,222 @@ pub(crate) fn normalize_swift_source(source: &[u8]) -> NormalizedSwiftSource {
     }
 
     NormalizedSwiftSource { bytes }
+}
+
+fn associated_type_default(source: &[u8], start: usize) -> Option<(usize, usize)> {
+    if !starts_token(source, start, b"associatedtype") {
+        return None;
+    }
+    let (name, name_end) = next_word(source, skip_trivia(source, start + b"associatedtype".len()))?;
+    let equals = skip_trivia(source, name_end);
+    if source.get(equals) != Some(&b'=') {
+        return None;
+    }
+    let (default, end) = next_word(source, skip_trivia(source, equals + 1))?;
+    let where_start = skip_trivia(source, end);
+    if !starts_token(source, where_start, b"where") {
+        return None;
+    }
+    let (left, left_end) = next_word(source, skip_trivia(source, where_start + b"where".len()))?;
+    let comparison = skip_trivia(source, left_end);
+    if source[left..left_end] != source[name..name_end]
+        || source.get(comparison..comparison + 2) != Some(b"==")
+    {
+        return None;
+    }
+    let (right, right_end) = next_word(source, skip_trivia(source, comparison + 2))?;
+    (source[right..right_end] == source[default..end]).then_some((equals, end))
+}
+
+struct DirectiveGroup<'tree> {
+    directives: Vec<Node<'tree>>,
+    balanced: bool,
+}
+
+/// Reparse confirmed conditional switch cases and locate unbalanced case directives.
+pub(crate) fn recover_conditional_switches(
+    parser: &mut Parser,
+    tree: &Tree,
+    source: &[u8],
+) -> (Option<Tree>, Option<Point>) {
+    let groups = switch_directive_candidates(tree.root_node(), source);
+    if groups.is_empty() {
+        return (None, None);
+    }
+
+    let mut trial = source.to_vec();
+    for group in &groups {
+        for directive in &group.directives {
+            mask_non_newline_bytes(&mut trial, directive.start_byte(), directive.end_byte());
+        }
+    }
+
+    // Without the directives, the grammar can identify the actual switch entries
+    // even when it initially mistook the whole switch for a trailing closure.
+    let Some(parsed) = parser.parse(&trial, None) else {
+        return (None, None);
+    };
+    let mut rejected = Vec::new();
+    let mut unbalanced = None;
+    for group in &groups {
+        let mut anchors = group.directives.iter().map(|directive| {
+            let next = skip_trivia(&trial, directive.end_byte());
+            switch_boundary(
+                parsed.root_node(),
+                next,
+                directive_kind(*directive) == Some("#endif"),
+            )
+        });
+        let first = anchors.next().flatten();
+        let at_switch_boundary = first.is_some() && anchors.all(|anchor| anchor == first);
+        let crosses_switch_end = first.is_some_and(|switch| {
+            group
+                .directives
+                .last()
+                .is_some_and(|directive| directive.end_byte() > switch.end_byte())
+        });
+        if (!group.balanced && at_switch_boundary) || crosses_switch_end {
+            let point = group.directives[0].start_position();
+            unbalanced = Some(unbalanced.map_or(point, |earlier: Point| earlier.min(point)));
+        }
+        if !group.balanced || !at_switch_boundary {
+            rejected.push(group);
+        }
+    }
+
+    if rejected.is_empty() {
+        return (Some(parsed), unbalanced);
+    }
+    if rejected.len() == groups.len() {
+        return (None, unbalanced);
+    }
+    for group in rejected {
+        for directive in &group.directives {
+            let range = directive.byte_range();
+            trial[range.clone()].copy_from_slice(&source[range]);
+        }
+    }
+    (parser.parse(&trial, None), unbalanced)
+}
+
+fn switch_directive_candidates<'tree>(
+    root: Node<'tree>,
+    source: &[u8],
+) -> Vec<DirectiveGroup<'tree>> {
+    let mut stack = vec![root];
+    let mut pending: Vec<Vec<Node<'tree>>> = Vec::new();
+    let mut groups = Vec::new();
+    while let Some(node) = stack.pop() {
+        if node.kind() != "directive" {
+            let start = stack.len();
+            stack.extend(node.named_children(&mut node.walk()));
+            stack[start..].reverse();
+            continue;
+        }
+        match directive_kind(node) {
+            Some("#if") => pending.push(vec![node]),
+            Some("#elseif" | "#else") => {
+                if let Some(open) = pending.last_mut() {
+                    open.push(node);
+                } else {
+                    groups.push(DirectiveGroup {
+                        directives: vec![node],
+                        balanced: false,
+                    });
+                }
+            }
+            Some("#endif") => {
+                let mut directives = pending.pop().unwrap_or_default();
+                let balanced = !directives.is_empty()
+                    && !directives[..directives.len() - 1]
+                        .iter()
+                        .any(|directive| directive_kind(*directive) == Some("#else"));
+                directives.push(node);
+                groups.push(DirectiveGroup {
+                    directives,
+                    balanced,
+                });
+            }
+            _ => {}
+        }
+    }
+    groups.extend(pending.into_iter().map(|directives| DirectiveGroup {
+        directives,
+        balanced: false,
+    }));
+    groups.retain(|group| {
+        group.directives.iter().all(|directive| {
+            is_standalone_directive(*directive, source)
+                && (directive_kind(*directive) == Some("#endif")
+                    || followed_by_case(*directive, source))
+        })
+    });
+    groups
+}
+
+fn directive_kind(node: Node<'_>) -> Option<&'static str> {
+    node.child(0).map(|keyword| keyword.kind())
+}
+
+fn followed_by_case(node: Node<'_>, source: &[u8]) -> bool {
+    let next = skip_trivia(source, node.end_byte());
+    [b"case".as_slice(), b"default", b"@unknown", b"#if"]
+        .iter()
+        .any(|keyword| starts_token(source, next, keyword))
+}
+
+fn is_standalone_directive(node: Node<'_>, source: &[u8]) -> bool {
+    let before = &source[..node.start_byte()];
+    let line_start = before
+        .iter()
+        .rposition(|byte| matches!(byte, b'\r' | b'\n'))
+        .map_or(0, |index| index + 1);
+    let line_tail = source[node.end_byte()..]
+        .split(|byte| matches!(byte, b'\r' | b'\n'))
+        .next()
+        .unwrap_or_default();
+    !node.has_error()
+        && before[line_start..].iter().all(u8::is_ascii_whitespace)
+        && skip_trivia(line_tail, 0) == line_tail.len()
+}
+
+fn switch_boundary(root: Node<'_>, offset: usize, allow_close: bool) -> Option<Node<'_>> {
+    let mut node = root.descendant_for_byte_range(offset, offset + 1)?;
+    while node.start_byte() == offset {
+        if node.kind() == "switch_entry" || (allow_close && node.kind() == "}") {
+            return node
+                .parent()
+                .filter(|parent| parent.kind() == "switch_statement");
+        }
+        node = node.parent()?;
+    }
+    None
+}
+
+fn nil_literal_unit_type(
+    source: &[u8],
+    start: usize,
+    previous: Option<(usize, usize)>,
+) -> Option<(usize, usize)> {
+    if !starts_token(source, start, b"init")
+        || previous.is_some_and(|(start, end)| matches!(&source[start..end], b"." | b"#"))
+    {
+        return None;
+    }
+    let params = skip_trivia(source, start + b"init".len());
+    let label = skip_trivia(source, params + 1);
+    if source.get(params) != Some(&b'(') || !starts_token(source, label, b"nilLiteral") {
+        return None;
+    }
+    let colon = skip_trivia(source, label + b"nilLiteral".len());
+    let opening = skip_trivia(source, colon + 1);
+    if source.get(colon) != Some(&b':') || source.get(opening) != Some(&b'(') {
+        return None;
+    }
+    let end = unit_expression_end(source, opening)?;
+    let close = skip_trivia(source, end);
+    (source.get(close) == Some(&b')') && source.get(skip_trivia(source, close + 1)) == Some(&b'{'))
+        .then_some((opening, end))
 }
 
 fn unit_expression_end(source: &[u8], opening_index: usize) -> Option<usize> {
@@ -482,7 +717,7 @@ fn starts_token(source: &[u8], index: usize, token: &[u8]) -> bool {
     source.get(index..index + token.len()) == Some(token)
         && source
             .get(index + token.len())
-            .is_none_or(|byte| !is_identifier_byte(*byte))
+            .is_none_or(|byte| !is_word_byte(*byte))
 }
 
 fn is_identifier_byte(byte: u8) -> bool {

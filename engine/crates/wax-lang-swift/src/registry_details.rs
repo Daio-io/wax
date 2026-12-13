@@ -17,8 +17,7 @@ use crate::component_detect::collect_component_declarations;
 use crate::discover::SwiftDiscoverError;
 use crate::swift_ast::{
     ImportBindings, ParseSwiftFileError, ParsedSwiftFile, collect_import_bindings,
-    collect_swift_files, new_parser, parse_swift_file_permissive, partial_tree_parse_diagnostic,
-    tree_has_syntax_errors, unparseable_file_diagnostic,
+    collect_swift_files, new_parser, parse_swift_file_permissive, unparseable_file_diagnostic,
 };
 
 #[derive(Debug)]
@@ -157,13 +156,11 @@ pub fn discover_registry_details(
         let relative_path = repo_relative_path(repo_root, &file);
         match parse_swift_file_permissive(&mut parser, &file) {
             Ok(parsed) => {
-                let damaged = tree_has_syntax_errors(&parsed.tree);
-                if damaged {
+                let gap = parsed.parse_gap(&relative_path);
+                let damaged = gap.is_some();
+                if let Some(diagnostic) = gap {
                     damaged_paths.push(relative_path.clone());
-                    diagnostics.push(partial_tree_parse_diagnostic(
-                        parsed.tree.root_node(),
-                        &relative_path,
-                    ));
+                    diagnostics.push(diagnostic);
                 }
                 sources.push(ParsedSource {
                     parsed,
@@ -518,23 +515,11 @@ fn is_public_declaration(node: tree_sitter::Node<'_>, source: &[u8]) -> bool {
 }
 
 fn signature_text(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
-    let text = node.utf8_text(source).ok()?.trim();
-    let body_start = find_top_level_body(text).unwrap_or(text.len());
-    let signature = text[..body_start].trim();
-    (!signature.is_empty()).then(|| signature.to_owned())
-}
-
-fn find_top_level_body(text: &str) -> Option<usize> {
-    let mut parens = 0_u32;
-    for (index, character) in text.char_indices() {
-        match character {
-            '(' => parens += 1,
-            ')' => parens = parens.saturating_sub(1),
-            '{' if parens == 0 => return Some(index),
-            _ => {}
-        }
-    }
-    None
+    let end = node
+        .child_by_field_name("body")
+        .map_or(node.end_byte(), |body| body.start_byte());
+    let signature = std::str::from_utf8(source.get(node.start_byte()..end)?).ok()?;
+    non_empty(signature.trim())
 }
 
 fn parameters_from_initializer(
@@ -727,20 +712,17 @@ fn parameter_from_text(text: &str) -> Option<RegistryParameter> {
         [_, internal, ..] => *internal,
         [] => return None,
     };
-    let (type_text, default) = value
-        .split_once('=')
-        .map_or((value.trim(), None), |(type_text, default)| {
-            (type_text.trim(), non_empty(default.trim()))
-        });
+    // Defaults are siblings of the parameter node. An equals sign inside
+    // the parameter can belong to source trivia in the type.
     Some(RegistryParameter {
         name: name.to_owned(),
-        type_text: non_empty(type_text),
+        type_text: non_empty(value.trim()),
         package: None,
         type_kind: None,
         allowed_values: Vec::new(),
         description: None,
-        required: Some(default.is_none()),
-        default,
+        required: None,
+        default: None,
         extra: Map::new(),
     })
 }

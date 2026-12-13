@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use wax_contract::{Diagnostic, DiagnosticSeverity, SourceLocation};
 
-use crate::swift_recovery::normalize_swift_source;
+use crate::swift_recovery::{normalize_swift_source, recover_conditional_switches};
 
 /// Parsed Swift file.
 #[derive(Debug)]
@@ -16,6 +16,38 @@ pub(crate) struct ParsedSwiftFile {
     pub(crate) tree: tree_sitter::Tree,
     /// Original source text retained for extraction and diagnostics.
     pub(crate) source: String,
+    unbalanced_switch_directive: Option<tree_sitter::Point>,
+}
+
+impl ParsedSwiftFile {
+    fn has_syntax_errors(&self) -> bool {
+        self.tree.root_node().has_error() || self.unbalanced_switch_directive.is_some()
+    }
+
+    /// Reports the first known syntax error while allowing partial extraction.
+    pub(crate) fn parse_gap(&self, relative_file: &str) -> Option<Diagnostic> {
+        if !self.has_syntax_errors() {
+            return None;
+        }
+        let first_error = first_error_node(self.tree.root_node()).map(|node| node.start_position());
+        let start = first_error
+            .into_iter()
+            .chain(self.unbalanced_switch_directive)
+            .min();
+        Some(Diagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: "parse_failed".to_owned(),
+            message: format!(
+                "tree-sitter reported syntax errors in {relative_file}; file scanned with gaps"
+            ),
+            location: start.map(|start| SourceLocation {
+                file: relative_file.to_owned(),
+                line: u32::try_from(start.row.saturating_add(1)).unwrap_or(u32::MAX),
+                column: Some(u32::try_from(start.column.saturating_add(1)).unwrap_or(u32::MAX)),
+                root_group: None,
+            }),
+        })
+    }
 }
 
 /// Errors produced while parsing a Swift source file.
@@ -140,7 +172,7 @@ pub(crate) fn collect_swift_files(
 ///
 /// Recoverable Swift syntax is normalized in a byte-preserving buffer before parsing.
 /// Unlike strict parsing, remaining syntax errors do not fail the parse. Callers should
-/// extract symbols from the returned tree even when `tree.root_node().has_error()`.
+/// extract symbols from the returned tree even when a parse gap is reported.
 pub(crate) fn parse_swift_file_permissive(
     parser: &mut tree_sitter::Parser,
     path: &Path,
@@ -153,8 +185,17 @@ pub(crate) fn parse_swift_file_permissive(
     let tree = parser
         .parse(&normalized.bytes, None)
         .ok_or_else(|| ParseSwiftFileError::ParseFailed(path.to_path_buf()))?;
+    let (recovered, unbalanced_switch_directive) = if normalized.bytes.contains(&b'#') {
+        recover_conditional_switches(parser, &tree, &normalized.bytes)
+    } else {
+        (None, None)
+    };
 
-    Ok(ParsedSwiftFile { tree, source })
+    Ok(ParsedSwiftFile {
+        tree: recovered.unwrap_or(tree),
+        source,
+        unbalanced_switch_directive,
+    })
 }
 
 /// Parses a Swift file and fails on any syntax error.
@@ -164,16 +205,11 @@ pub(crate) fn parse_swift_file_strict(
     path: &Path,
 ) -> Result<ParsedSwiftFile, ParseSwiftFileError> {
     let parsed = parse_swift_file_permissive(parser, path)?;
-    if tree_has_syntax_errors(&parsed.tree) {
+    if parsed.has_syntax_errors() {
         return Err(ParseSwiftFileError::ParseFailed(path.to_path_buf()));
     }
 
     Ok(parsed)
-}
-
-/// Returns whether tree-sitter reported recoverable syntax errors in a parsed tree.
-pub(crate) fn tree_has_syntax_errors(tree: &tree_sitter::Tree) -> bool {
-    tree.root_node().has_error()
 }
 
 /// Diagnostic emitted when tree-sitter returns no syntax tree for a source file.
@@ -189,35 +225,6 @@ pub(crate) fn unparseable_file_diagnostic(relative_file: &str) -> Diagnostic {
             root_group: None,
         }),
     }
-}
-
-/// Diagnostic emitted when tree-sitter recovers a partial tree with syntax errors.
-pub(crate) fn partial_tree_parse_diagnostic(
-    root: tree_sitter::Node<'_>,
-    relative_file: &str,
-) -> Diagnostic {
-    Diagnostic {
-        severity: DiagnosticSeverity::Error,
-        code: "parse_failed".to_owned(),
-        message: format!(
-            "tree-sitter reported syntax errors in {relative_file}; file scanned with gaps"
-        ),
-        location: first_syntax_error_location(root, relative_file),
-    }
-}
-
-fn first_syntax_error_location(
-    root: tree_sitter::Node<'_>,
-    relative_file: &str,
-) -> Option<SourceLocation> {
-    let node = first_error_node(root)?;
-    let start = node.start_position();
-    Some(SourceLocation {
-        file: relative_file.to_owned(),
-        line: u32::try_from(start.row.saturating_add(1)).unwrap_or(u32::MAX),
-        column: Some(u32::try_from(start.column.saturating_add(1)).unwrap_or(u32::MAX)),
-        root_group: None,
-    })
 }
 
 fn first_error_node(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
