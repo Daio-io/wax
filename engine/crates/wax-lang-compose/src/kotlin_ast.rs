@@ -6,6 +6,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+const DISCOVERY_FILE_BUDGET: Duration = Duration::from_secs(2);
+const BUDGET_CLOCK_INTERVAL: u32 = 1024;
+
 use wax_contract::{Diagnostic, DiagnosticSeverity, SourceLocation};
 
 use crate::kotlin_recovery::{
@@ -155,7 +158,7 @@ pub(crate) struct ParseBudget<'a>(Option<&'a dyn Fn(bool) -> bool>);
 #[derive(Debug)]
 pub(crate) struct ParseTimedOut;
 
-impl ParseBudget<'_> {
+impl<'a> ParseBudget<'a> {
     pub(crate) fn check(self) -> Result<(), ParseTimedOut> {
         if self.expired() {
             return Err(ParseTimedOut);
@@ -165,6 +168,13 @@ impl ParseBudget<'_> {
 
     pub(crate) fn expired(self) -> bool {
         self.0.is_some_and(|expired| expired(false))
+    }
+
+    pub(crate) fn periodic(self) -> BudgetPoll<'a> {
+        BudgetPoll {
+            budget: self,
+            checks: Cell::new(0),
+        }
     }
 
     pub(crate) fn parse(
@@ -189,6 +199,19 @@ impl ParseBudget<'_> {
     }
 }
 
+pub(crate) struct BudgetPoll<'a> {
+    budget: ParseBudget<'a>,
+    checks: Cell<u32>,
+}
+
+impl BudgetPoll<'_> {
+    pub(crate) fn expired(&self) -> bool {
+        let checks = self.checks.get().wrapping_add(1);
+        self.checks.set(checks);
+        (checks.is_multiple_of(BUDGET_CLOCK_INTERVAL) || checks == 1) && self.budget.expired()
+    }
+}
+
 pub(crate) fn parse_kotlin_file_permissive(
     parser: &mut tree_sitter::Parser,
     path: &Path,
@@ -200,19 +223,17 @@ pub(crate) fn parse_kotlin_file_permissive(
 pub(crate) fn parse_kotlin_file_for_discovery(
     parser: &mut tree_sitter::Parser,
     path: &Path,
-    fake_deadline: Option<&dyn Fn(bool) -> bool>,
 ) -> Result<ParsedKotlinFile, ParseKotlinFileError> {
     let source = read_kotlin_source(path)?;
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + DISCOVERY_FILE_BUDGET;
     let cancelled = Cell::new(false);
     // Preprocessing searches can stop early and rely on the enclosing pass
     // to propagate the timeout. Keep expiry latched for that final check.
-    let deadline_expired = |parsing| {
+    let deadline_expired = |_| {
         if cancelled.get() {
             return true;
         }
-        let expired =
-            fake_deadline.map_or_else(|| Instant::now() >= deadline, |check| check(parsing));
+        let expired = Instant::now() >= deadline;
         if expired {
             cancelled.set(true);
         }
@@ -907,6 +928,19 @@ fn simple_identifier_from_expression(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fake_deadline_expires_file_without_waiting() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("Slow.kt");
+        fs::write(&path, "@Composable fun Slow() {}\n").expect("write source");
+        let mut parser = new_parser().expect("Kotlin parser");
+        let expired = |_| true;
+        let source = read_kotlin_source(&path).expect("read source");
+        let timed_out =
+            parse_kotlin_source_permissive(&mut parser, &path, source, ParseBudget(Some(&expired)));
+        assert!(matches!(timed_out, Err(ParseKotlinFileError::TimedOut(_))));
+    }
     use crate::kotlin_recovery::ComponentScopePolicy;
 
     fn parse_tree(source: &str) -> tree_sitter::Tree {

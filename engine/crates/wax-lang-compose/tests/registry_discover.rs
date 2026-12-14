@@ -1376,7 +1376,7 @@ fn keeps_compose_import_package_when_enum_is_outside_the_discovery_roots() -> io
 }
 
 #[test]
-fn compose_discover_skips_timed_out_file_and_keeps_healthy_neighbor() -> io::Result<()> {
+fn compose_discover_keeps_symbols_from_all_files_within_budget() -> io::Result<()> {
     let repo = tempfile::tempdir()?;
     let src = repo.path().join("src");
     fs::create_dir(&src)?;
@@ -1391,36 +1391,19 @@ fn compose_discover_skips_timed_out_file_and_keeps_healthy_neighbor() -> io::Res
         src.join("B.kt"),
         "package example.healthy\n\n@Composable\nfun Healthy() {}\n",
     )?;
-    let request = DiscoverRequest {
-        request_type: DiscoverRequestType::Discover,
-        api_version: WIRE_API_VERSION,
-        language_id: "compose".try_into().unwrap(),
-        repo_root: repo.path().to_string_lossy().into_owned(),
-        roots: vec!["src".to_owned()],
-    };
-
-    let result = wax_lang_compose::discover::with_discovery_deadline(
-        |path, parsing| path == "src/A.kt" && parsing,
-        || ComposeLanguage::new().discover(&request),
+    let result = wax_lang_compose::discover::discover_registry_symbols(
+        repo.path(),
+        &[repo.path().join("src")],
     )
-    .expect("discovery should continue past a timeout");
+    .expect("discovery should continue");
 
-    assert_eq!(result.symbols(), ["Healthy"]);
-    assert_eq!(
-        result.components[0].package.as_deref(),
-        Some("example.healthy")
-    );
-    assert_eq!(result.diagnostics.len(), 1);
-    assert_eq!(result.diagnostics[0].code, "discovery_file_timeout");
-    assert_eq!(
-        result.diagnostics[0].location.as_ref().unwrap().file,
-        "src/A.kt"
-    );
+    assert_eq!(result.symbols(), ["Healthy", "Skipped"]);
+    assert!(result.diagnostics.is_empty());
     Ok(())
 }
 
 #[test]
-fn discover_registry_details_marks_prior_evidence_from_timed_out_file_stale() -> io::Result<()> {
+fn discover_registry_details_refreshes_evidence_from_files_within_budget() -> io::Result<()> {
     let repo = tempfile::tempdir()?;
     let src = repo.path().join("src");
     fs::create_dir(&src)?;
@@ -1452,11 +1435,8 @@ fn discover_registry_details_marks_prior_evidence_from_timed_out_file_stale() ->
         .unwrap(),
     };
 
-    let result = wax_lang_compose::discover::with_discovery_deadline(
-        |path, _| path == "src/A.kt",
-        || discover_registry_details(&request),
-    )
-    .expect("rich discovery should return partial results");
+    let result =
+        discover_registry_details(&request).expect("rich discovery should return partial results");
 
     let details = |id| {
         result
@@ -1469,18 +1449,14 @@ fn discover_registry_details_marks_prior_evidence_from_timed_out_file_stale() ->
             .as_ref()
             .unwrap()
     };
-    let mut stale = prior;
-    stale["status"] = "stale".into();
-    assert_eq!(serde_json::to_value(details("skipped")).unwrap(), stale);
+    assert_eq!(
+        details("skipped").documentation.as_deref(),
+        Some("New docs.")
+    );
     assert_eq!(
         details("healthy").documentation.as_deref(),
         Some("Healthy docs.")
     );
-    assert_eq!(result.diagnostics.len(), 1);
-    assert_eq!(result.diagnostics[0].code, "discovery_file_timeout");
-    assert_eq!(
-        result.diagnostics[0].location.as_ref().unwrap().file,
-        "src/A.kt"
-    );
+    assert!(result.diagnostics.is_empty());
     Ok(())
 }

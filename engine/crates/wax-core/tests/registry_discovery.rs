@@ -1916,6 +1916,12 @@ fn forced_discovery_preserves_persisted_state_when_either_pass_times_out() {
                 "code": "discovery_file_timeout",
                 "message": "Kotlin discovery timed out",
                 "location": { "file": "src/Another.kt", "line": 1 }
+            },
+            {
+                "severity": "error",
+                "code": "discovery_file_timeout",
+                "message": "Kotlin discovery timed out",
+                "location": null
             }
         ]);
         let diagnostics = |pass| {
@@ -1963,11 +1969,13 @@ esac
         assert!(matches!(
             &error,
             RegistryDiscoverError::DiscoverSubprocess(DiscoverError::FileTimeout { paths })
-                if paths == &["src/Another.kt", "src/Slow.kt"]
+                if paths == &["<unknown file>", "src/Another.kt", "src/Slow.kt"]
         ));
         let message = error.to_string();
         assert!(
-            message.contains("src/Another.kt") && message.contains("src/Slow.kt"),
+            message.contains("src/Another.kt")
+                && message.contains("src/Slow.kt")
+                && message.contains("<unknown file>"),
             "{message}"
         );
         assert_eq!(snapshot(), before);

@@ -215,8 +215,11 @@ fn lex_kotlin<'a>(
     let mut unbalanced_delimiters = Vec::new();
 
     let mut index = 0;
+    let poll = budget.periodic();
     while index < bytes.len() {
-        budget.check()?;
+        if poll.expired() {
+            budget.check()?;
+        }
         match bytes[index] {
             b'/' if bytes.get(index + 1) == Some(&b'/') => {
                 index = skip_line_comment(bytes, index + 2, budget);
@@ -308,7 +311,9 @@ fn lex_kotlin<'a>(
                 token_starts.push(index);
                 index += 1;
                 while index < bytes.len() && is_identifier_byte(bytes[index]) {
-                    budget.check()?;
+                    if poll.expired() {
+                        budget.check()?;
+                    }
                     index += 1;
                 }
             }
@@ -461,15 +466,11 @@ fn safe_recovery_boundaries(
     let mut boundaries = BTreeSet::new();
     for &token in &lexed.token_starts {
         budget.check()?;
-        let in_brace = lexed
-            .delimiters
-            .iter()
-            .take_while(|_| !budget.expired())
-            .any(|delimiter| {
-                delimiter.kind == DelimiterKind::Brace
-                    && delimiter.open < token
-                    && token < delimiter.close
-            });
+        let in_brace = lexed.delimiters.iter().any(|delimiter| {
+            delimiter.kind == DelimiterKind::Brace
+                && delimiter.open < token
+                && token < delimiter.close
+        });
         let at_type_member = in_brace && is_immediate_type_member(&lexed, token);
         if (!in_brace || at_type_member)
             && [
@@ -514,7 +515,6 @@ fn is_immediate_type_member(lexed: &LexedKotlin<'_>, token: usize) -> bool {
         .iter()
         .copied()
         .rev()
-        .take_while(|_| !lexed.budget.expired())
         .filter(|candidate| search_start <= *candidate && *candidate < body.start)
         .filter(|candidate| is_top_level_in_range(lexed, *candidate, search_start, body.start))
         .any(|candidate| {
@@ -528,24 +528,21 @@ fn is_immediate_type_member(lexed: &LexedKotlin<'_>, token: usize) -> bool {
 fn statement_start_after_line_or_semicolon(
     bytes: &[u8],
     token: usize,
-    budget: ParseBudget<'_>,
+    _budget: ParseBudget<'_>,
 ) -> Option<usize> {
     let newline = bytes[..token]
         .iter()
         .enumerate()
         .rev()
-        .take_while(|_| !budget.expired())
         .find_map(|(index, byte)| (*byte == b'\n').then_some(index));
     let line_start = newline.map_or(0, |index| index + 1);
     let after_semicolon = bytes[..token]
         .iter()
         .rev()
-        .take_while(|_| !budget.expired())
         .find(|byte| !byte.is_ascii_whitespace())
         .is_some_and(|byte| *byte == b';');
     let at_line_start = bytes[line_start..token]
         .iter()
-        .take_while(|_| !budget.expired())
         .all(|byte| byte.is_ascii_whitespace());
     (after_semicolon || at_line_start).then_some(newline.map_or(token, |index| index + 1))
 }
@@ -1571,7 +1568,8 @@ fn skip_ascii_whitespace(bytes: &[u8], mut index: usize) -> usize {
 }
 
 fn skip_line_comment(bytes: &[u8], mut index: usize, budget: ParseBudget<'_>) -> usize {
-    while index < bytes.len() && bytes[index] != b'\n' && !budget.expired() {
+    let poll = budget.periodic();
+    while index < bytes.len() && bytes[index] != b'\n' && !poll.expired() {
         index += 1;
     }
     index
@@ -1579,7 +1577,8 @@ fn skip_line_comment(bytes: &[u8], mut index: usize, budget: ParseBudget<'_>) ->
 
 fn skip_block_comment(bytes: &[u8], mut index: usize, budget: ParseBudget<'_>) -> usize {
     let mut depth = 1_u32;
-    while index < bytes.len() && !budget.expired() {
+    let poll = budget.periodic();
+    while index < bytes.len() && !poll.expired() {
         match (bytes.get(index), bytes.get(index + 1)) {
             (Some(b'/'), Some(b'*')) => {
                 depth = depth.saturating_add(1);
@@ -1599,7 +1598,8 @@ fn skip_block_comment(bytes: &[u8], mut index: usize, budget: ParseBudget<'_>) -
 }
 
 fn skip_triple_quoted_string(bytes: &[u8], mut index: usize, budget: ParseBudget<'_>) -> usize {
-    while index + 2 < bytes.len() && !budget.expired() {
+    let poll = budget.periodic();
+    while index + 2 < bytes.len() && !poll.expired() {
         if bytes[index] == b'"' && bytes[index + 1] == b'"' && bytes[index + 2] == b'"' {
             return index + 3;
         }
@@ -1614,7 +1614,8 @@ fn skip_quoted_literal(
     delimiter: u8,
     budget: ParseBudget<'_>,
 ) -> usize {
-    while index < bytes.len() && !budget.expired() {
+    let poll = budget.periodic();
+    while index < bytes.len() && !poll.expired() {
         match bytes[index] {
             b'\\' => index = index.saturating_add(2),
             byte if byte == delimiter => return index + 1,
@@ -1625,7 +1626,8 @@ fn skip_quoted_literal(
 }
 
 fn skip_backticked_identifier(bytes: &[u8], mut index: usize, budget: ParseBudget<'_>) -> usize {
-    while index < bytes.len() && !budget.expired() {
+    let poll = budget.periodic();
+    while index < bytes.len() && !poll.expired() {
         if bytes[index] == b'`' {
             return index + 1;
         }

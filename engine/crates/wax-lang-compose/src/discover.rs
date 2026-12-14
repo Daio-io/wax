@@ -1,9 +1,7 @@
 //! Compose registry symbol discovery.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 
 use wax_contract::{Diagnostic, DiagnosticSeverity, SourceLocation};
 use wax_lang_api::DiscoveredRegistrySymbol;
@@ -159,17 +157,9 @@ pub(crate) fn collect_and_parse_kotlin_sources(
 
     let mut parsed_files = Vec::new();
     let mut damaged_paths = Vec::new();
-    let fake_deadline = DISCOVERY_DEADLINE.with(|slot| slot.borrow().clone());
     for file_path in kotlin_files {
         let relative_path = repo_relative_path(parse_root, &file_path);
-        let expired = fake_deadline
-            .as_ref()
-            .map(|check| |parsing| check(&relative_path, parsing));
-        match parse_kotlin_file_for_discovery(
-            &mut parser,
-            &file_path,
-            expired.as_ref().map(|check| check as &dyn Fn(bool) -> bool),
-        ) {
+        match parse_kotlin_file_for_discovery(&mut parser, &file_path) {
             Ok(parsed) => {
                 let package = package_name_from_source(
                     parsed.primary_tree().root_node(),
@@ -365,31 +355,4 @@ mod tests {
             "partial discovery message should explain retained symbol coverage"
         );
     }
-}
-
-type FakeDeadline = Rc<dyn Fn(&str, bool) -> bool>;
-
-thread_local! {
-    static DISCOVERY_DEADLINE: RefCell<Option<FakeDeadline>> = const { RefCell::new(None) };
-}
-
-/// Runs discovery with a scoped fake deadline for integration tests.
-///
-/// The predicate receives the repository-relative path and whether the check
-/// comes from tree-sitter's progress callback.
-#[doc(hidden)]
-pub fn with_discovery_deadline<T>(
-    expired: impl Fn(&str, bool) -> bool + 'static,
-    run: impl FnOnce() -> T,
-) -> T {
-    struct Restore(Option<FakeDeadline>);
-
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            DISCOVERY_DEADLINE.with(|slot| slot.replace(self.0.take()));
-        }
-    }
-
-    let _restore = Restore(DISCOVERY_DEADLINE.with(|slot| slot.replace(Some(Rc::new(expired)))));
-    run()
 }

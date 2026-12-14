@@ -268,7 +268,7 @@ pub enum DiscoverError {
         diagnostics: Vec<Diagnostic>,
     },
     /// A per-file timeout made a registry replacement incomplete.
-    #[error("registry replacement aborted after file discovery timed out (paths: {paths:?})")]
+    #[error("registry replacement aborted after file discovery timed out (paths: {})", paths.join(", "))]
     FileTimeout {
         /// Repository-relative paths reported by the pack.
         paths: Vec<String>,
@@ -297,11 +297,22 @@ fn reject_file_timeouts(diagnostics: &[Diagnostic]) -> Result<(), DiscoverError>
     }
 
     let paths = timed_out
-        .filter_map(|diagnostic| diagnostic.location.as_ref())
-        .map(|location| location.file.clone())
+        .map(|diagnostic| {
+            diagnostic
+                .location
+                .as_ref()
+                .map(|location| location.file.clone())
+                .or_else(|| {
+                    diagnostic
+                        .message
+                        .strip_prefix("Kotlin discovery timed out for ")
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| "<unknown file>".to_owned())
+        })
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .collect();
+        .collect::<Vec<_>>();
     Err(DiscoverError::FileTimeout { paths })
 }
 
