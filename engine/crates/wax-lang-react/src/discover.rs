@@ -100,6 +100,7 @@ pub(crate) struct ParsedReactSourceFile {
     pub package: Option<Rc<PackageManifest>>,
     /// Parsed module AST and source metadata (`parsed.file` is repo-relative).
     pub parsed: ParsedReactModule,
+    /// SWC resolver contexts for unresolved references and module-level bindings.
     pub binding_contexts: (SyntaxContext, SyntaxContext),
 }
 

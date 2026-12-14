@@ -1983,14 +1983,14 @@ esac
 }
 
 #[test]
-fn generated_react_ids_preserve_dotted_component_paths() {
+fn generated_react_ids_keep_the_shared_symbol_id_shape() {
     let repo = TestRepo::new("registry-discovery-dotted-react-ids");
     let source_root = repo.path().join("src");
     fs::create_dir_all(&source_root).unwrap();
     let wax_home = install_discover_fixture_pack(
         "react",
         "0.1.0",
-        r#"{"type":"discover_symbols","api_version":1,"language_id":"react","symbols":["Combobox.ClearButton","ComboboxClearButton"],"diagnostics":[]}"#,
+        r#"{"type":"discover_symbols","api_version":1,"language_id":"react","symbols":["Combobox.ClearButton"],"diagnostics":[]}"#,
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
     );
 
@@ -2012,8 +2012,5 @@ fn generated_react_ids_preserve_dotted_component_paths() {
         .iter()
         .map(|component| component["id"].as_str().unwrap())
         .collect();
-    assert_eq!(
-        ids,
-        ["ds.combobox.clear-button", "ds.combobox-clear-button"]
-    );
+    assert_eq!(ids, ["ds.combobox-clear-button"]);
 }

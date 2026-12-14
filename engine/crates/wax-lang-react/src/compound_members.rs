@@ -100,10 +100,11 @@ impl<'a> CompoundMembers<'a> {
             }
         }
         if !accepted.is_empty() {
+            let aliases = module_aliases(&file.parsed.module);
             file.parsed.module.visit_with(&mut OtherWrites {
                 members: &mut members,
                 accepted,
-                aliases: BTreeMap::new(),
+                aliases,
             });
         }
         members
@@ -180,13 +181,9 @@ impl<'a> CompoundMembers<'a> {
         else {
             return;
         };
-        if let Some(property) = match &member.prop {
-            MemberProp::Ident(property) => Some(property.sym.as_ref()),
-            MemberProp::Computed(property) => string_key(&property.expr),
-            MemberProp::PrivateName(_) => return,
-        } {
+        if let Some(property) = member_property_key(member) {
             self.write(owner, property, value);
-        } else {
+        } else if member_is_dynamic(member) {
             self.dynamic.insert(owner);
         }
     }
@@ -261,11 +258,40 @@ impl<'a> CompoundMembers<'a> {
     }
 }
 
+fn module_aliases(module: &swc_ecma_ast::Module) -> BTreeMap<Id, Id> {
+    struct AliasCollector(BTreeMap<Id, Id>);
+    impl Visit for AliasCollector {
+        fn visit_var_declarator(&mut self, declaration: &swc_ecma_ast::VarDeclarator) {
+            if let (Pat::Ident(binding), Some(init)) = (&declaration.name, &declaration.init)
+                && let Expr::Ident(target) = peel_expr(init)
+            {
+                self.0.insert(binding.id.to_id(), target.to_id());
+            }
+            declaration.visit_children_with(self);
+        }
+    }
+    let mut collector = AliasCollector(BTreeMap::new());
+    module.visit_with(&mut collector);
+    collector.0
+}
+
 fn string_key(expr: &Expr) -> Option<&str> {
     let Expr::Lit(Lit::Str(key)) = peel_expr(expr) else {
         return None;
     };
     key.value.as_str()
+}
+
+fn member_property_key(member: &MemberExpr) -> Option<&str> {
+    match &member.prop {
+        MemberProp::Ident(property) => Some(property.sym.as_ref()),
+        MemberProp::Computed(property) => string_key(&property.expr),
+        MemberProp::PrivateName(_) => None,
+    }
+}
+
+fn member_is_dynamic(member: &MemberExpr) -> bool {
+    matches!(member.prop, MemberProp::Computed(_)) && member_property_key(member).is_none()
 }
 
 struct OtherWrites<'a, 'index> {
@@ -291,11 +317,7 @@ impl OtherWrites<'_, '_> {
         }) else {
             return;
         };
-        let property = match &member.prop {
-            MemberProp::Ident(property) => Some(property.sym.as_ref()),
-            MemberProp::Computed(property) => string_key(&property.expr),
-            MemberProp::PrivateName(_) => return,
-        };
+        let property = member_property_key(member);
         if let Some(property) = property {
             if let Some(existing) = self
                 .members
@@ -305,7 +327,7 @@ impl OtherWrites<'_, '_> {
             {
                 *existing = None;
             }
-        } else {
+        } else if member_is_dynamic(member) {
             self.members.dynamic.insert(owner);
         }
     }

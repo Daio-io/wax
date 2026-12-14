@@ -1032,12 +1032,12 @@ impl<'graph, 'files> ExportTraversal<'graph, 'files> {
             let name = binding.declaration_name.as_str();
             let record = &self.modules[path];
             let properties = record.compound.properties(name);
+            let has_properties = properties.is_some();
             if binding.type_declaration.is_none() && !record.components.contains(name) {
-                let factory = properties
-                    .is_some()
+                let factory = has_properties
                     .then(|| self.compound_factory_callback(path, name))
                     .flatten();
-                let proven_alias = properties.is_some()
+                let proven_alias = has_properties
                     && record
                         .compound
                         .alias_root(name)

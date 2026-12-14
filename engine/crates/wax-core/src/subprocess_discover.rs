@@ -134,11 +134,7 @@ impl SubprocessLanguageDiscoverer {
         let symbols =
             run_subprocess_discover(&self.manifest, symbol_request(&request), &cancellation)?;
         reject_file_timeouts(&symbols.diagnostics)?;
-        request.registry = replacement_seed(
-            request.registry,
-            symbols.components,
-            request.language_id.as_str(),
-        )?;
+        request.registry = replacement_seed(request.registry, symbols.components)?;
         let mut enriched =
             run_subprocess_registry_discover(&self.manifest, request, &cancellation, false)?;
         reject_file_timeouts(&enriched.diagnostics)?;
@@ -361,11 +357,7 @@ fn run_subprocess_registry_discover(
             if enumerate_first {
                 let symbols =
                     run_subprocess_discover(manifest, symbol_request(&request), cancellation)?;
-                request.registry = replacement_seed(
-                    request.registry,
-                    symbols.components,
-                    request.language_id.as_str(),
-                )?;
+                request.registry = replacement_seed(request.registry, symbols.components)?;
                 diagnostics = symbols.diagnostics;
             }
             let response = exchange_wire_request(
@@ -416,11 +408,7 @@ fn run_legacy_registry_fallback(
     };
     let legacy = run_subprocess_discover(manifest, legacy_request, cancellation)?;
     Ok(DiscoverRegistryResult {
-        document: normalize_legacy_registry(
-            request.registry,
-            &legacy.components,
-            request.language_id.as_str(),
-        )?,
+        document: normalize_legacy_registry(request.registry, &legacy.components)?,
         diagnostics: legacy.diagnostics,
     })
 }
@@ -428,7 +416,6 @@ fn run_legacy_registry_fallback(
 fn normalize_legacy_registry(
     mut document: RegistryDocument,
     discovered: &[DiscoveredRegistrySymbol],
-    language: &str,
 ) -> Result<RegistryDocument, DiscoverError> {
     let discovered = normalized_symbol_components(discovered.to_vec());
     let mut seen_ids = document
@@ -450,7 +437,7 @@ fn normalize_legacy_registry(
             continue;
         }
 
-        let id = generated_component_id(language, &candidate.symbol);
+        let id = generated_component_id(&candidate.symbol);
         if let Some(first_symbol) = seen_ids.insert(id.clone(), candidate.symbol.clone()) {
             return Err(DiscoverError::IdCollision {
                 id,
@@ -475,7 +462,6 @@ fn normalize_legacy_registry(
 fn replacement_seed(
     mut document: RegistryDocument,
     discovered: Vec<DiscoveredRegistrySymbol>,
-    language: &str,
 ) -> Result<RegistryDocument, DiscoverError> {
     let existing = std::mem::take(&mut document.components);
     let mut components = Vec::new();
@@ -483,7 +469,7 @@ fn replacement_seed(
     let mut matched_existing = BTreeSet::new();
 
     for candidate in normalized_symbol_components(discovered) {
-        let generated_id = generated_component_id(language, &candidate.symbol);
+        let generated_id = generated_component_id(&candidate.symbol);
         let id_match = existing
             .iter()
             .position(|component| component.id == generated_id);
@@ -560,12 +546,7 @@ fn normalized_symbol_components(
         .collect()
 }
 
-fn generated_component_id(language: &str, symbol: &str) -> String {
-    if language == "react" && symbol.contains('.') {
-        // Keep JSX path boundaries distinct from word boundaries within each name.
-        let segments: Vec<_> = symbol.split('.').map(kebab_case_symbol).collect();
-        return format!("ds.{}", segments.join("."));
-    }
+fn generated_component_id(symbol: &str) -> String {
     format!("ds.{}", kebab_case_symbol(symbol))
 }
 

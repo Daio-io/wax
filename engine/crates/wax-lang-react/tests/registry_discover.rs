@@ -3747,7 +3747,7 @@ fn excludes_type_evidence_from_unreachable_barrels() -> io::Result<()> {
 fn excludes_declared_values_without_a_runtime_binding() -> io::Result<()> {
     let files = [
         (
-            "src/index.ts",
+            "src/index.tsx",
             "export { Phantom, Overloaded } from './module';",
         ),
         (
@@ -5044,7 +5044,7 @@ fn invalidates_compound_members_after_untracked_member_writes() -> io::Result<()
 fn discovers_compound_members_attached_in_a_reexporting_barrel() -> io::Result<()> {
     let files = [
         (
-            "src/index.ts",
+            "src/index.tsx",
             "import { Input } from './input'; const Search = () => <input />; Input.Search = Search; export { Input };",
         ),
         (
