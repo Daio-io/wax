@@ -13,6 +13,7 @@ use thiserror::Error;
 use wax_contract::{
     Diagnostic, RegistryComponent, RegistryDetails, RegistryDocument, RegistryExtractionStatus,
 };
+use wax_lang_api::discover::DISCOVERY_FILE_TIMEOUT;
 use wax_lang_api::{
     DiscoverRegistryRequest, DiscoverRegistryResult, DiscoverRequest, DiscoverRequestType,
     DiscoveredRegistrySymbol, WIRE_API_VERSION, WireErrorCode, WirePackRequest, WirePackResponse,
@@ -123,7 +124,8 @@ impl SubprocessLanguageDiscoverer {
     /// Returns the process, transport, timeout, protocol, and typed wire errors
     /// documented by [`Self::discover`] and [`Self::discover_registry`]. Also
     /// returns [`DiscoverError::IdCollision`] when distinct current symbols
-    /// generate the same registry id.
+    /// generate the same registry id, or [`DiscoverError::FileTimeout`] when
+    /// either discovery pass reports a per-file timeout.
     pub fn discover_replacement_registry(
         &self,
         mut request: DiscoverRegistryRequest,
@@ -131,9 +133,11 @@ impl SubprocessLanguageDiscoverer {
         let cancellation = LanguageCancellationToken::new();
         let symbols =
             run_subprocess_discover(&self.manifest, symbol_request(&request), &cancellation)?;
+        reject_file_timeouts(&symbols.diagnostics)?;
         request.registry = replacement_seed(request.registry, symbols.components)?;
         let mut enriched =
             run_subprocess_registry_discover(&self.manifest, request, &cancellation, false)?;
+        reject_file_timeouts(&enriched.diagnostics)?;
         let mut diagnostics = symbols.diagnostics;
         diagnostics.append(&mut enriched.diagnostics);
         enriched.diagnostics = diagnostics;
@@ -263,6 +267,12 @@ pub enum DiscoverError {
         /// Structured diagnostics returned by the language pack.
         diagnostics: Vec<Diagnostic>,
     },
+    /// A per-file timeout made a registry replacement incomplete.
+    #[error("registry replacement aborted after file discovery timed out (paths: {paths:?})")]
+    FileTimeout {
+        /// Repository-relative paths reported by the pack.
+        paths: Vec<String>,
+    },
     /// Two discovered symbols collapsed to the same generated registry id.
     #[error(
         "discovered symbols `{first_symbol}` and `{second_symbol}` both generate registry id `{id}`"
@@ -275,6 +285,24 @@ pub enum DiscoverError {
         /// Second symbol that produced the id.
         second_symbol: String,
     },
+}
+
+fn reject_file_timeouts(diagnostics: &[Diagnostic]) -> Result<(), DiscoverError> {
+    let mut timed_out = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == DISCOVERY_FILE_TIMEOUT)
+        .peekable();
+    if timed_out.peek().is_none() {
+        return Ok(());
+    }
+
+    let paths = timed_out
+        .filter_map(|diagnostic| diagnostic.location.as_ref())
+        .map(|location| location.file.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    Err(DiscoverError::FileTimeout { paths })
 }
 
 fn run_subprocess_discover(

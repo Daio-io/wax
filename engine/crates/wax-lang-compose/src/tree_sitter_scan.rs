@@ -1184,7 +1184,7 @@ fn scan_repository_with_parser(
                 }
                 parsed_files.push((relative_file, parsed));
             }
-            Err(ParseKotlinFileError::ParseFailed(_)) => {
+            Err(ParseKotlinFileError::ParseFailed(_) | ParseKotlinFileError::TimedOut(_)) => {
                 parse_failures += 1;
                 diagnostics.push(unparseable_file_diagnostic(&relative_file));
             }
@@ -1426,7 +1426,7 @@ mod tests {
         source: &str,
         registry: &RegistryIndex,
     ) -> (Vec<LocalComponent>, Vec<UsageSite>) {
-        let normalized = normalize_kotlin_for_parse(source);
+        let normalized = normalize_kotlin_for_parse(source, Default::default()).unwrap();
         let mut parser = make_parser();
         let tree = parser.parse(normalized.bytes.as_slice(), None).unwrap();
         let clean = [ByteRange {
@@ -2820,7 +2820,7 @@ fun BrokenScreen(
     }
 
     fn extract_hardcoded_styles(source: &str) -> Vec<HardcodedStyleSite> {
-        let normalized = normalize_kotlin_for_parse(source);
+        let normalized = normalize_kotlin_for_parse(source, Default::default()).unwrap();
         let mut parser = make_parser();
         let tree = parser.parse(normalized.bytes.as_slice(), None).unwrap();
         let clean = [ByteRange {
@@ -2854,7 +2854,7 @@ fun BrokenScreen(
     }
 
     fn extract_token_sites(source: &str, index: &RegistryTokenIndex) -> Vec<TokenSite> {
-        let normalized = normalize_kotlin_for_parse(source);
+        let normalized = normalize_kotlin_for_parse(source, Default::default()).unwrap();
         let mut parser = make_parser();
         let tree = parser.parse(normalized.bytes.as_slice(), None).unwrap();
         let clean = [ByteRange {

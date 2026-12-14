@@ -1882,3 +1882,94 @@ fn discovery_rejects_conflicting_css_variant_identities_without_writing() {
         }
     }
 }
+
+#[test]
+fn forced_discovery_preserves_persisted_state_when_either_pass_times_out() {
+    for timeout_pass in ["symbols", "details"] {
+        let repo = TestRepo::new("registry-discovery-file-timeout");
+        let wax_home = install_rich_discover_fixture_pack();
+        fs::create_dir_all(repo.path().join("src")).unwrap();
+        write_compose_config_with_roots(repo.path(), &["src"]);
+        write_compose_lockfile(repo.path());
+        let paths = [
+            repo.path().join(".wax/compose.registry.json"),
+            repo.path().join(".wax/wax.config.json"),
+            repo.path().join(".wax/wax.lock.json"),
+        ];
+        fs::write(
+            &paths[0],
+            r#"{"schema_version":1,"components":[{"id":"legacy","symbol":"LegacyControl"}]}"#,
+        )
+        .unwrap();
+        let snapshot = || paths.each_ref().map(|path| fs::read(path).unwrap());
+        let before = snapshot();
+
+        let timeout = json!([
+            {
+                "severity": "error",
+                "code": "discovery_file_timeout",
+                "message": "Kotlin discovery timed out",
+                "location": { "file": "src/Slow.kt", "line": 1 }
+            },
+            {
+                "severity": "error",
+                "code": "discovery_file_timeout",
+                "message": "Kotlin discovery timed out",
+                "location": { "file": "src/Another.kt", "line": 1 }
+            }
+        ]);
+        let diagnostics = |pass| {
+            if pass == timeout_pass {
+                timeout.to_string()
+            } else {
+                "[]".into()
+            }
+        };
+        fs::write(
+            wax_home.path().join("langs/compose/0.1.0/wax-lang-compose"),
+            format!(
+                r#"#!/bin/sh
+request=$(cat)
+case "$request" in
+  *'"type":"capabilities"'*)
+    printf '%s\n' '{{"type":"capabilities","api_version":1,"language_id":"compose","registry_details_v1":true}}'
+    ;;
+  *'"type":"discover_registry"'*)
+    printf '%s\n' '{{"type":"registry_details","api_version":1,"language_id":"compose","document":{{"schema_version":1,"components":[{{"id":"ds.healthy","symbol":"Healthy"}}]}},"diagnostics":{}}}'
+    ;;
+  *)
+    printf '%s\n' '{{"type":"discover_symbols","api_version":1,"language_id":"compose","symbols":["Healthy"],"diagnostics":{}}}'
+    ;;
+esac
+"#,
+                diagnostics("details"),
+                diagnostics("symbols"),
+            ),
+        )
+        .unwrap();
+
+        let error = discover_registry(RegistryDiscoverOptions {
+            wax_home: Some(WaxHome::new(wax_home.path())),
+            repo_root: repo.path(),
+            language_id: "compose",
+            roots: vec![],
+            dry_run: false,
+            force: true,
+            design_system_id: None,
+            design_system_name: None,
+        })
+        .expect_err(timeout_pass);
+
+        assert!(matches!(
+            &error,
+            RegistryDiscoverError::DiscoverSubprocess(DiscoverError::FileTimeout { paths })
+                if paths == &["src/Another.kt", "src/Slow.kt"]
+        ));
+        let message = error.to_string();
+        assert!(
+            message.contains("src/Another.kt") && message.contains("src/Slow.kt"),
+            "{message}"
+        );
+        assert_eq!(snapshot(), before);
+    }
+}

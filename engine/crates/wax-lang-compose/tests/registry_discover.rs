@@ -1374,3 +1374,113 @@ fn keeps_compose_import_package_when_enum_is_outside_the_discovery_roots() -> io
     assert!(parameter.allowed_values.is_empty());
     Ok(())
 }
+
+#[test]
+fn compose_discover_skips_timed_out_file_and_keeps_healthy_neighbor() -> io::Result<()> {
+    let repo = tempfile::tempdir()?;
+    let src = repo.path().join("src");
+    fs::create_dir(&src)?;
+    fs::write(
+        src.join("A.kt"),
+        format!(
+            "@Composable\nfun Skipped() {{}}\n{}",
+            "private fun filler() {}\n".repeat(256)
+        ),
+    )?;
+    fs::write(
+        src.join("B.kt"),
+        "package example.healthy\n\n@Composable\nfun Healthy() {}\n",
+    )?;
+    let request = DiscoverRequest {
+        request_type: DiscoverRequestType::Discover,
+        api_version: WIRE_API_VERSION,
+        language_id: "compose".try_into().unwrap(),
+        repo_root: repo.path().to_string_lossy().into_owned(),
+        roots: vec!["src".to_owned()],
+    };
+
+    let result = wax_lang_compose::discover::with_discovery_deadline(
+        |path, parsing| path == "src/A.kt" && parsing,
+        || ComposeLanguage::new().discover(&request),
+    )
+    .expect("discovery should continue past a timeout");
+
+    assert_eq!(result.symbols(), ["Healthy"]);
+    assert_eq!(
+        result.components[0].package.as_deref(),
+        Some("example.healthy")
+    );
+    assert_eq!(result.diagnostics.len(), 1);
+    assert_eq!(result.diagnostics[0].code, "discovery_file_timeout");
+    assert_eq!(
+        result.diagnostics[0].location.as_ref().unwrap().file,
+        "src/A.kt"
+    );
+    Ok(())
+}
+
+#[test]
+fn discover_registry_details_marks_prior_evidence_from_timed_out_file_stale() -> io::Result<()> {
+    let repo = tempfile::tempdir()?;
+    let src = repo.path().join("src");
+    fs::create_dir(&src)?;
+    fs::write(
+        src.join("A.kt"),
+        "/** New docs. */\n@Composable\nfun Skipped() {}\n",
+    )?;
+    fs::write(
+        src.join("B.kt"),
+        "/** Healthy docs. */\n@Composable\nfun Healthy() {}\n",
+    )?;
+    let prior = serde_json::json!({
+        "status": "complete",
+        "documentation": "Prior docs.",
+        "source_evidence": { "path": "src/A.kt", "start_line": 1, "end_line": 3 }
+    });
+    let request = DiscoverRegistryRequest {
+        api_version: WIRE_API_VERSION,
+        language_id: "compose".try_into().unwrap(),
+        repo_root: repo.path().to_string_lossy().into_owned(),
+        roots: vec!["src".to_owned()],
+        registry: serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "components": [
+                { "id": "skipped", "symbol": "Skipped", "details": prior },
+                { "id": "healthy", "symbol": "Healthy" }
+            ]
+        }))
+        .unwrap(),
+    };
+
+    let result = wax_lang_compose::discover::with_discovery_deadline(
+        |path, _| path == "src/A.kt",
+        || discover_registry_details(&request),
+    )
+    .expect("rich discovery should return partial results");
+
+    let details = |id| {
+        result
+            .document
+            .components
+            .iter()
+            .find(|component| component.id == id)
+            .unwrap()
+            .details
+            .as_ref()
+            .unwrap()
+    };
+    let mut stale = prior;
+    stale["status"] = "stale".into();
+    assert_eq!(serde_json::to_value(details("skipped")).unwrap(), stale);
+    assert_eq!(
+        details("healthy").documentation.as_deref(),
+        Some("Healthy docs.")
+    );
+    assert_eq!(result.diagnostics.len(), 1);
+    assert_eq!(result.diagnostics[0].code, "discovery_file_timeout");
+    assert_eq!(
+        result.diagnostics[0].location.as_ref().unwrap().file,
+        "src/A.kt"
+    );
+    Ok(())
+}
