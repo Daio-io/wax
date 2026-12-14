@@ -89,6 +89,9 @@ impl std::error::Error for ReactDiscoverError {
 
 pub(crate) type DamagedReactSources = BTreeMap<String, Option<Rc<PackageManifest>>>;
 
+#[derive(Debug, Default)]
+pub(crate) struct DamagedReactManifests(pub BTreeSet<PathBuf>);
+
 /// Successfully parsed React source file with package metadata.
 #[derive(Debug)]
 pub(crate) struct ParsedReactSourceFile {
@@ -112,7 +115,7 @@ pub fn discover_registry_symbols(
     roots: &[PathBuf],
 ) -> Result<DiscoverSymbolsResult, ReactDiscoverError> {
     let mut diagnostics = Vec::new();
-    let (parsed_files, damaged_paths) =
+    let (parsed_files, damaged_paths, _) =
         collect_and_parse_react_sources(parse_root, roots, true, &mut diagnostics)?;
 
     let mut components = BTreeMap::<String, Option<String>>::new();
@@ -156,7 +159,14 @@ pub(crate) fn collect_and_parse_react_sources(
     roots: &[PathBuf],
     include_declarations: bool,
     diagnostics: &mut Vec<Diagnostic>,
-) -> Result<(Vec<ParsedReactSourceFile>, DamagedReactSources), ReactDiscoverError> {
+) -> Result<
+    (
+        Vec<ParsedReactSourceFile>,
+        DamagedReactSources,
+        DamagedReactManifests,
+    ),
+    ReactDiscoverError,
+> {
     let mut source_files = Vec::new();
     for root in roots {
         if !root.exists() {
@@ -207,7 +217,7 @@ pub(crate) fn collect_and_parse_react_sources(
         }
     }
 
-    diagnostics.extend(damaged_manifests.into_iter().map(|path| Diagnostic {
+    diagnostics.extend(damaged_manifests.iter().map(|path| Diagnostic {
         severity: DiagnosticSeverity::Warning,
         code: DAMAGED_PACKAGE_MANIFEST.to_owned(),
         message: "could not read a valid package manifest".to_owned(),
@@ -218,7 +228,11 @@ pub(crate) fn collect_and_parse_react_sources(
             root_group: None,
         }),
     }));
-    Ok((parsed_files, damaged_paths))
+    Ok((
+        parsed_files,
+        damaged_paths,
+        DamagedReactManifests(damaged_manifests),
+    ))
 }
 
 pub(crate) fn resolve_react_bindings(module: &mut Module) {
@@ -1101,7 +1115,7 @@ mod tests {
         )?;
 
         let mut diagnostics = Vec::new();
-        let (parsed, damaged) = collect_and_parse_react_sources(
+        let (parsed, damaged, _) = collect_and_parse_react_sources(
             Path::new("."),
             &[fs::canonicalize(&source_root)?],
             false,

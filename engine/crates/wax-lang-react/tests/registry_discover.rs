@@ -4944,4 +4944,46 @@ fn discovers_only_public_subpaths_with_proven_default_bindings() {
             .collect::<Vec<_>>(),
         ["@acme/ui/Compatible", "@acme/ui/Exact", "@acme/ui/Wild"]
     );
+    assert_eq!(
+        result
+            .document
+            .components
+            .iter()
+            .map(|component| component.id.as_str())
+            .collect::<Vec<_>>(),
+        ["button", "bridge"]
+    );
+    assert_eq!(
+        result.document.components[0].react_default_imports,
+        ["@acme/ui/Compatible", "@acme/ui/Exact", "@acme/ui/Wild"]
+    );
+    assert!(
+        result.document.components[1]
+            .react_default_imports
+            .is_empty()
+    );
+}
+
+#[test]
+fn nested_nameless_manifest_keeps_outer_package_ownership() {
+    let result = discover_files(
+        &["src"],
+        &[
+            (
+                "package.json",
+                r#"{"name":"@acme/ui","exports":{".":"./src/index.ts"}}"#,
+            ),
+            ("src/index.ts", "export { Button } from './esm/Button';"),
+            ("src/esm/package.json", r#"{"type":"module"}"#),
+            (
+                "src/esm/Button.tsx",
+                "export function Button() { return <button />; }",
+            ),
+        ],
+    )
+    .unwrap();
+
+    assert_eq!(result.components.len(), 1);
+    assert_eq!(result.components[0].symbol, "Button");
+    assert_eq!(result.components[0].package.as_deref(), Some("@acme/ui"));
 }

@@ -64,13 +64,14 @@ pub(crate) fn package_for_file<'a>(
                 .get("name")
                 .and_then(Value::as_str)
                 .filter(|name| !name.is_empty());
-            ManifestLookup::Boundary(name.map(str::to_owned).map(|name| {
-                Rc::new(PackageManifest {
-                    name,
+            match name {
+                Some(name) => ManifestLookup::Boundary(Some(Rc::new(PackageManifest {
+                    name: name.to_owned(),
                     directory: directory.to_path_buf(),
                     json,
-                })
-            }))
+                }))),
+                None => ManifestLookup::Missing,
+            }
         });
         match manifest {
             ManifestLookup::Missing => {}
@@ -464,8 +465,13 @@ impl<'a> ModuleExports<'a> {
 
 pub(crate) struct PublicExports<'a> {
     pub bindings: Vec<PublicBinding<'a>>,
-    pub default_subpaths: BTreeMap<String, (&'a str, String)>,
+    pub default_subpaths: BTreeMap<String, DefaultSubpathOwner<'a>>,
     damaged_prefixes: BTreeSet<(Option<&'a str>, String)>,
+}
+
+pub(crate) struct DefaultSubpathOwner<'a> {
+    pub package: &'a str,
+    pub symbol: String,
 }
 
 impl PublicExports<'_> {
@@ -674,7 +680,7 @@ fn default_subpaths<'a>(
     files: &BTreeSet<PathBuf>,
     modules: &BTreeMap<&'a Path, ModuleExports<'a>>,
     bindings: &[PublicBinding<'a>],
-) -> BTreeMap<String, (&'a str, String)> {
+) -> BTreeMap<String, DefaultSubpathOwner<'a>> {
     let mut routes = BTreeMap::new();
     let mut publishers = BTreeMap::new();
     for package in sources
@@ -805,7 +811,13 @@ fn default_subpaths<'a>(
             if let Some(symbol) = canonical.next()
                 && canonical.all(|other| other == symbol)
             {
-                routes.insert(specifier, (package.name.as_str(), symbol.to_owned()));
+                routes.insert(
+                    specifier,
+                    DefaultSubpathOwner {
+                        package: package.name.as_str(),
+                        symbol: symbol.to_owned(),
+                    },
+                );
             }
         }
     }

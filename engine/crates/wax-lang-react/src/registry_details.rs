@@ -22,9 +22,8 @@ use wax_lang_api::{
 
 use crate::component_detect::{LocalValue, module_export_name, simple_binding_ident};
 use crate::discover::{
-    ComponentType, DAMAGED_PACKAGE_MANIFEST, DamagedReactSources, ParsedReactSourceFile,
-    ReactDiscoverError, ReactWrapperCallees, collect_and_parse_react_sources,
-    collect_discovery_css_files,
+    ComponentType, DamagedReactSources, ParsedReactSourceFile, ReactDiscoverError,
+    ReactWrapperCallees, collect_and_parse_react_sources, collect_discovery_css_files,
 };
 use crate::files::is_declaration_file;
 use crate::module_graph::{normalize_relative_path, resolve_path_candidates};
@@ -104,7 +103,7 @@ pub fn discover_registry_details(
         .map(|root| repo_root.join(root))
         .collect();
     let mut diagnostics = Vec::new();
-    let (parsed_files, damaged_paths) =
+    let (parsed_files, damaged_paths, damaged_manifests) =
         collect_and_parse_react_sources(repo_root, &absolute_roots, true, &mut diagnostics)?;
     let relative_roots: Vec<_> = absolute_roots
         .iter()
@@ -188,10 +187,7 @@ pub fn discover_registry_details(
         &mut document,
         &request.registry,
         &exports,
-        !damaged_paths.is_empty()
-            || diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.code == DAMAGED_PACKAGE_MANIFEST),
+        !damaged_paths.is_empty() || !damaged_manifests.0.is_empty(),
     );
     enrich_explicit_tokens(&mut document, repo_root, &damaged_paths);
     discover_palette_tokens(
@@ -1835,7 +1831,7 @@ fn enrich_default_imports(
         .iter()
         .flat_map(|component| component.react_default_imports.iter().cloned())
         .collect();
-    for (specifier, (package, symbol)) in &exports.default_subpaths {
+    for (specifier, owner) in &exports.default_subpaths {
         // A creator-supplied binding is authoritative, even if source also proves it.
         if claimed.contains(specifier) {
             continue;
@@ -1845,8 +1841,9 @@ fn enrich_default_imports(
             .iter_mut()
             .enumerate()
             .filter(|(_, component)| {
-                component.package.as_deref() == Some(*package)
-                    && (component.symbol == *symbol || component.aliases.contains(symbol))
+                component.package.as_deref() == Some(owner.package)
+                    && (component.symbol == owner.symbol
+                        || component.aliases.contains(&owner.symbol))
             });
         if let Some((index, component)) = matched.next()
             && matched.next().is_none()

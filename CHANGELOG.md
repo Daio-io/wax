@@ -121,6 +121,10 @@
 
 ### wax-lang-react
 
+- Derive React default subpath imports from exact and single-wildcard
+  `package.json` exports when discovery proves they reach an existing public
+  component. Rediscovery refreshes generated routes, preserves creator supplied
+  imports, and retains prior evidence while package manifests are damaged.
 - Detect hard-coded radius values in physical and logical per-corner properties
   in JSX inline styles.
 - **Behavior change** — Imports into files owned by configured package exports

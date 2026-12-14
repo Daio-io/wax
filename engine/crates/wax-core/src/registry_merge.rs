@@ -301,15 +301,8 @@ impl MergeEntry for RegistryComponent {
     }
 
     fn merge_observation(&mut self, observed: &Self) -> bool {
-        let key = DISCOVERED_REACT_DEFAULT_IMPORTS;
-        let previous = self
-            .details
-            .as_ref()
-            .and_then(|details| details.extra.get(key));
-        let fresh = observed
-            .details
-            .as_ref()
-            .and_then(|details| details.extra.get(key));
+        let previous = discovery_owned_imports(self);
+        let fresh = discovery_owned_imports(observed);
         let mut details = merge_details(self.details.as_ref(), observed.details.as_ref(), false);
         let mut imports_changed = false;
         if let Some(fresh) = fresh.and_then(serde_json::Value::as_array)
@@ -335,9 +328,12 @@ impl MergeEntry for RegistryComponent {
         } else if let Some(details) = &mut details {
             // An older pack may refresh other details without observing React bindings.
             if let Some(previous) = previous {
-                details.extra.insert(key.to_owned(), previous.clone());
+                details.extra.insert(
+                    DISCOVERED_REACT_DEFAULT_IMPORTS.to_owned(),
+                    previous.clone(),
+                );
             } else {
-                details.extra.remove(key);
+                details.extra.remove(DISCOVERED_REACT_DEFAULT_IMPORTS);
             }
         }
         if self.details == details && !imports_changed {
@@ -346,6 +342,14 @@ impl MergeEntry for RegistryComponent {
         self.details = details;
         true
     }
+}
+
+fn discovery_owned_imports(component: &RegistryComponent) -> Option<&serde_json::Value> {
+    component
+        .details
+        .as_ref()?
+        .extra
+        .get(DISCOVERED_REACT_DEFAULT_IMPORTS)
 }
 
 impl MergeEntry for RegistryToken {
