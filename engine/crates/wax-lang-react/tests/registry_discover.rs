@@ -4830,3 +4830,118 @@ fn discovers_and_counts_tailwind_aspect_ratio_tokens() {
         2
     );
 }
+
+#[test]
+fn discovers_only_public_subpaths_with_proven_default_bindings() {
+    let repo = tempfile::tempdir().unwrap();
+    for (path, source) in [
+        (
+            "package.json",
+            r#"{"name":"@acme/ui","exports":{
+              ".":"./src/index.js",
+              "./Exact":"./src/Wild/index.js",
+              "./Blocked":null,
+              "./Shadowed":"./src/Private.tsx",
+              "./hidden/*":null,
+              "./Foreign":"./src/nested/index.js",
+              "./ForeignBridge":"./src/ForeignBridge.tsx",
+              "./Outside":"./outside/index.js",
+              "./Compatible":{"types":"./outside/index.d.ts","import":"./src/Wild/index.js","default":"./src/other.ts"},
+              "./Conflict":{"import":"./src/Wild/index.js","default":"./src/Private.tsx"},
+              "./Unsupported":{"browser":"./src/Wild/index.js","default":"./src/other.ts"},
+              "./Ambiguous":"./src/ambiguous.ts",
+              "./*":"./src/*/index.js"
+            }}"#,
+        ),
+        (
+            "src/index.ts",
+            "export { Implementation as Button } from './Button'; export { Bridge as ForeignBridge } from './nested';",
+        ),
+        (
+            "src/Button.tsx",
+            "export const Implementation = () => <button />;",
+        ),
+        (
+            "src/Wild/index.ts",
+            "export { Implementation as default } from '../Button';",
+        ),
+        (
+            "src/Blocked/index.ts",
+            "export { Implementation as default } from '../Button';",
+        ),
+        (
+            "src/Shadowed/index.ts",
+            "export { Implementation as default } from '../Button';",
+        ),
+        (
+            "src/hidden/Deep/index.ts",
+            "export { Implementation as default } from '../../Button';",
+        ),
+        ("src/nested/package.json", r#"{"name":"nested"}"#),
+        (
+            "src/nested/index.ts",
+            "export { Implementation as default } from '../Button'; export { default as Bridge } from '../ForeignBridge';",
+        ),
+        (
+            "src/ForeignBridge.tsx",
+            "export default function ForeignBridge() { return <button />; }",
+        ),
+        (
+            "outside/index.ts",
+            "export { Implementation as default } from '../src/Button';",
+        ),
+        (
+            "src/Private.tsx",
+            "export default function Button() { return <button />; }",
+        ),
+        (
+            "src/other.ts",
+            "import { Implementation as Local } from './Button'; export default Local;",
+        ),
+        (
+            "src/ambiguous.ts",
+            "export { Choice as default } from './stars';",
+        ),
+        (
+            "src/stars.ts",
+            "export * from './one'; export * from './two';",
+        ),
+        (
+            "src/one.ts",
+            "export { Implementation as Choice } from './Button';",
+        ),
+        (
+            "src/two.ts",
+            "export { default as Choice } from './Private';",
+        ),
+    ] {
+        let path = repo.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, source).unwrap();
+    }
+    let result = discover_registry_details(&DiscoverRegistryRequest {
+        api_version: WIRE_API_VERSION,
+        language_id: "react".try_into().unwrap(),
+        repo_root: repo.path().display().to_string(),
+        roots: vec!["src".into()],
+        registry: serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "components": [
+                {"id": "button", "symbol": "Button", "package": "@acme/ui"},
+                {"id": "bridge", "symbol": "ForeignBridge", "package": "@acme/ui"}
+            ]
+        }))
+        .unwrap(),
+    })
+    .unwrap();
+
+    assert_eq!(
+        result
+            .document
+            .components
+            .iter()
+            .flat_map(|component| &component.react_default_imports)
+            .collect::<Vec<_>>(),
+        ["@acme/ui/Compatible", "@acme/ui/Exact", "@acme/ui/Wild"]
+    );
+}

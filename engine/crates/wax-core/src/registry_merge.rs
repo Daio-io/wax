@@ -9,7 +9,10 @@ use wax_contract::{
     RegistryToken,
 };
 
-use wax_lang_api::{discovered_token_marker, refresh_discovered_token_value};
+use wax_lang_api::{
+    discover::DISCOVERED_REACT_DEFAULT_IMPORTS, discovered_token_marker,
+    refresh_discovered_token_value,
+};
 
 /// Result of merging discovered facts into an optional authored registry.
 #[derive(Debug, Clone, PartialEq)]
@@ -295,6 +298,53 @@ impl MergeEntry for RegistryComponent {
 
     fn set_details(&mut self, details: Option<RegistryDetails>) {
         self.details = details;
+    }
+
+    fn merge_observation(&mut self, observed: &Self) -> bool {
+        let key = DISCOVERED_REACT_DEFAULT_IMPORTS;
+        let previous = self
+            .details
+            .as_ref()
+            .and_then(|details| details.extra.get(key));
+        let fresh = observed
+            .details
+            .as_ref()
+            .and_then(|details| details.extra.get(key));
+        let mut details = merge_details(self.details.as_ref(), observed.details.as_ref(), false);
+        let mut imports_changed = false;
+        if let Some(fresh) = fresh.and_then(serde_json::Value::as_array)
+            && self.package == observed.package
+        {
+            let previous: BTreeSet<_> = previous
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .collect();
+            let mut imports = self.react_default_imports.clone();
+            imports.retain(|specifier| !previous.contains(specifier.as_str()));
+            for specifier in &observed.react_default_imports {
+                if fresh.iter().any(|value| value.as_str() == Some(specifier))
+                    && !imports.contains(specifier)
+                {
+                    imports.push(specifier.clone());
+                }
+            }
+            imports_changed = imports != self.react_default_imports;
+            self.react_default_imports = imports;
+        } else if let Some(details) = &mut details {
+            // An older pack may refresh other details without observing React bindings.
+            if let Some(previous) = previous {
+                details.extra.insert(key.to_owned(), previous.clone());
+            } else {
+                details.extra.remove(key);
+            }
+        }
+        if self.details == details && !imports_changed {
+            return false;
+        }
+        self.details = details;
+        true
     }
 }
 

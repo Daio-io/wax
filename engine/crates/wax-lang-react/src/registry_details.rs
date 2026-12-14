@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use serde_json::Map;
+use serde_json::{Map, Value};
 use swc_common::{Span, Spanned, comments::CommentKind};
 use swc_ecma_ast::{
     Decl, DefaultDecl, ExportSpecifier, Expr, Id, Ident, ImportSpecifier, MemberProp, ModuleDecl,
@@ -16,18 +16,21 @@ use wax_contract::{
     RegistryDocument, RegistryExtractionStatus, RegistryFieldGap, RegistryParameter,
     RegistryParameterTypeKind, RegistrySignature, RegistrySourceEvidence,
 };
-use wax_lang_api::{DiscoverRegistryRequest, DiscoverRegistryResult};
+use wax_lang_api::{
+    DiscoverRegistryRequest, DiscoverRegistryResult, discover::DISCOVERED_REACT_DEFAULT_IMPORTS,
+};
 
 use crate::component_detect::{LocalValue, module_export_name, simple_binding_ident};
 use crate::discover::{
-    ComponentType, DamagedReactSources, ParsedReactSourceFile, ReactDiscoverError,
-    ReactWrapperCallees, collect_and_parse_react_sources, collect_discovery_css_files,
+    ComponentType, DAMAGED_PACKAGE_MANIFEST, DamagedReactSources, ParsedReactSourceFile,
+    ReactDiscoverError, ReactWrapperCallees, collect_and_parse_react_sources,
+    collect_discovery_css_files,
 };
 use crate::files::is_declaration_file;
 use crate::module_graph::{normalize_relative_path, resolve_path_candidates};
 use crate::palette_discovery::{apply_token_evidence, discover_palette_tokens};
 use crate::public_exports::{
-    DiscoverySources, PublicBinding, public_bindings, relative_module_path,
+    DiscoverySources, PublicBinding, PublicExports, public_bindings, relative_module_path,
 };
 use crate::swc_parse::ParsedReactModule;
 use crate::tailwind_theme::discover_theme_tokens;
@@ -181,6 +184,15 @@ pub fn discover_registry_details(
 
     let mut document = request.registry.clone();
     enrich_components(&mut document, bindings, &declarations, &damaged_paths);
+    enrich_default_imports(
+        &mut document,
+        &request.registry,
+        &exports,
+        !damaged_paths.is_empty()
+            || diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == DAMAGED_PACKAGE_MANIFEST),
+    );
     enrich_explicit_tokens(&mut document, repo_root, &damaged_paths);
     discover_palette_tokens(
         &mut document,
@@ -1778,6 +1790,78 @@ fn enrich_components(
             "source_evidence",
             "no matching exported React component declaration was observed",
         ));
+    }
+}
+
+fn enrich_default_imports(
+    document: &mut RegistryDocument,
+    seed: &RegistryDocument,
+    exports: &PublicExports<'_>,
+    damaged: bool,
+) {
+    let mut generated = BTreeMap::<usize, BTreeSet<&str>>::new();
+    for (index, (component, previous)) in document
+        .components
+        .iter_mut()
+        .zip(&seed.components)
+        .enumerate()
+    {
+        let Some(marker) = previous
+            .details
+            .as_ref()
+            .and_then(|details| details.extra.get(DISCOVERED_REACT_DEFAULT_IMPORTS))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        let prior: BTreeSet<_> = marker.iter().filter_map(Value::as_str).collect();
+        let imports = generated.entry(index).or_default();
+        if damaged {
+            imports.extend(prior.into_iter().filter(|specifier| {
+                component
+                    .react_default_imports
+                    .iter()
+                    .any(|existing| existing == specifier)
+            }));
+        } else {
+            component
+                .react_default_imports
+                .retain(|specifier| !prior.contains(specifier.as_str()));
+        }
+    }
+
+    let claimed: BTreeSet<_> = document
+        .components
+        .iter()
+        .flat_map(|component| component.react_default_imports.iter().cloned())
+        .collect();
+    for (specifier, (package, symbol)) in &exports.default_subpaths {
+        // A creator-supplied binding is authoritative, even if source also proves it.
+        if claimed.contains(specifier) {
+            continue;
+        }
+        let mut matched = document
+            .components
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, component)| {
+                component.package.as_deref() == Some(*package)
+                    && (component.symbol == *symbol || component.aliases.contains(symbol))
+            });
+        if let Some((index, component)) = matched.next()
+            && matched.next().is_none()
+        {
+            component.react_default_imports.push(specifier.clone());
+            generated.entry(index).or_default().insert(specifier);
+        }
+    }
+    for (index, specifiers) in generated {
+        if let Some(details) = &mut document.components[index].details {
+            details.extra.insert(
+                DISCOVERED_REACT_DEFAULT_IMPORTS.to_owned(),
+                Value::Array(specifiers.into_iter().map(Value::from).collect()),
+            );
+        }
     }
 }
 

@@ -773,3 +773,110 @@ fn resolved_components(facts: &ScanFacts) -> Vec<(&str, &str, Option<&str>)> {
         })
         .collect()
 }
+
+#[test]
+fn discovered_default_subpath_resolves_a_renamed_consumer_import() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    for (path, contents) in [
+        (
+            "design-system/package.json",
+            r#"{"name":"@acme/ui","exports":{".":"./src/index.js","./Button":"./src/Button/index.js","./Manual":"./src/Button/index.js","./*":"./src/*/index.js"}}"#,
+        ),
+        (
+            "design-system/src/index.ts",
+            "export { default as Button } from './Button/index.js';",
+        ),
+        (
+            "design-system/src/Button/index.tsx",
+            "export default function InternalButton() { return <button />; }",
+        ),
+        (
+            "design-system/src/Link/index.ts",
+            "export { default } from '../Button/index.js';",
+        ),
+        (
+            "src/Screen.tsx",
+            "import Save from '@acme/ui/Button'; import Link from '@acme/ui/Link'; import Manual from '@acme/ui/Manual'; export const Screen = () => <><Save /><Link /><Manual /></>;",
+        ),
+    ] {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+    let mut discovery = DiscoverRegistryRequest {
+        api_version: WIRE_API_VERSION,
+        language_id: "react".try_into().unwrap(),
+        repo_root: root.display().to_string(),
+        roots: vec!["design-system/src".into()],
+        registry: serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "components": [{"id": "ui.button", "symbol": "Button", "package": "@acme/ui",
+                            "react_default_imports": ["@acme/ui/Manual"]}]
+        }))
+        .unwrap(),
+    };
+    let rediscover_and_scan = |discovery: &mut DiscoverRegistryRequest| {
+        discovery.registry = discover_registry_details(discovery).unwrap().document;
+        std::fs::write(
+            root.join("design-system/registry.json"),
+            serde_json::to_vec(&discovery.registry).unwrap(),
+        )
+        .unwrap();
+        ReactLanguage::new()
+            .scan(&scan_request(root, "discovered-default-subpath"))
+            .unwrap()
+    };
+
+    let all_imports = [
+        ("Save", "ds.Button", Some("@acme/ui#Button")),
+        ("Link", "ds.Button", Some("@acme/ui#Button")),
+        ("Manual", "ds.Button", Some("@acme/ui#Button")),
+    ];
+    assert_eq!(
+        resolved_components(&rediscover_and_scan(&mut discovery)),
+        all_imports
+    );
+
+    let route = root.join("design-system/src/Button/index.tsx");
+    let manifest = root.join("design-system/package.json");
+    let original_manifest = std::fs::read(&manifest).unwrap();
+    std::fs::write(&manifest, "{").unwrap();
+    assert_eq!(
+        resolved_components(&rediscover_and_scan(&mut discovery)),
+        all_imports
+    );
+    std::fs::write(&manifest, original_manifest).unwrap();
+
+    std::fs::write(&route, "export default function ( {").unwrap();
+    assert_eq!(
+        resolved_components(&rediscover_and_scan(&mut discovery)),
+        all_imports
+    );
+
+    std::fs::remove_file(&route).unwrap();
+    std::fs::write(
+        root.join("design-system/src/Button.tsx"),
+        "export default function InternalButton() { return <button />; }",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("design-system/src/index.ts"),
+        "export { default as Button } from './Button.js';",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("design-system/src/Link/index.ts"),
+        "export { default } from '../Button.js';",
+    )
+    .unwrap();
+    std::fs::write(
+        manifest,
+        r#"{"name":"@acme/ui","exports":{".":"./src/index.js","./*":"./src/*/index.js"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        resolved_components(&rediscover_and_scan(&mut discovery)),
+        [all_imports[1], all_imports[2]]
+    );
+}

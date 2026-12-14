@@ -63,6 +63,11 @@ Both `import SaveButton from '@mui/material/Button'` and
 Each subpath must be a literal specifier under the component's `package` and
 may appear only once per registry. Local module resolution takes precedence.
 
+`wax registry discover` records default subpaths from `package.json` exports
+when the collected source proves they reach the same declaration as a public
+root component. Rediscovery refreshes these generated bindings and preserves
+any subpaths you added to the registry yourself.
+
 ### Swift module exports
 
 A publisher can add the optional root field `swift_module_exports` to a Swift

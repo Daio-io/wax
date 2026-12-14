@@ -21,7 +21,7 @@ use crate::files::{ReactSourceFileCollection, is_css_file};
 use crate::registry::ReactRegistryIndex;
 use crate::swc_parse::ParsedReactModule;
 
-const SOURCE_EXTENSIONS: &[&str] = &[".ts", ".tsx", ".js", ".jsx"];
+pub(crate) const SOURCE_EXTENSIONS: &[&str] = &[".ts", ".tsx", ".js", ".jsx"];
 
 /// Resolver output for one imported or exported symbol.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -980,7 +980,7 @@ pub(crate) fn module_export_name(name: &ModuleExportName) -> String {
     }
 }
 
-fn match_wildcard_pattern<'a>(pattern: &'a str, value: &'a str) -> Option<&'a str> {
+pub(crate) fn match_wildcard_pattern<'a>(pattern: &str, value: &'a str) -> Option<&'a str> {
     if let Some(wildcard_index) = pattern.find('*') {
         let prefix = &pattern[..wildcard_index];
         let suffix = &pattern[wildcard_index + 1..];
