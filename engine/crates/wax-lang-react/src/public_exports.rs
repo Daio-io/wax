@@ -17,7 +17,7 @@ use wax_contract::{Diagnostic, DiagnosticSeverity, react_default_import_package}
 use crate::component_detect::{class_returns_jsx, is_pascal_case, module_export_name};
 
 use crate::component_scope::peel_expr;
-use crate::compound_members::{CompoundMembers, MemberValue};
+use crate::compound_members::{CompoundMembers, MemberValue, MemberWrites};
 use crate::discover::{
     ComponentType, DamagedReactSources, ParsedReactSourceFile, ReactWrapperCallees,
     default_expression_component, local_component_bindings, react_wrapper_callees,
@@ -695,23 +695,12 @@ pub(crate) fn public_bindings<'a>(
             }
         }
     }
-    for binding in &mut traversal.bindings {
-        let key = (binding.declaration_path, binding.declaration_name.as_str());
-        binding.type_declaration = type_declarations
-            .get(&key)
-            .map(|&(path, name)| (path, name.to_owned()));
-    }
-    traversal.expand_component_members(&type_declarations);
-    let default_subpaths = default_subpaths(
-        &entries,
-        &sources,
-        &runtime_files,
-        &modules,
-        &traversal.bindings,
-    );
+    let bindings = traversal.expand_component_members(&type_declarations);
+    let default_subpaths =
+        default_subpaths(&entries, &sources, &runtime_files, &modules, &bindings);
     diagnostics.extend(traversal.diagnostics.into_values());
     PublicExports {
-        bindings: traversal.bindings,
+        bindings,
         default_subpaths,
         damaged_prefixes: traversal.damaged_prefixes,
     }
@@ -838,19 +827,23 @@ fn default_subpaths<'a>(
             if !origins.all(|other| other == Some(origin)) {
                 continue;
             }
-            let mut canonical = root_bindings.iter().filter_map(|binding| {
-                (binding.declaration_path == module
-                    && binding.declaration_name == name
-                    && bindings.iter().any(|observed| {
-                        observed.component_symbol == binding.component_symbol
-                            && observed.symbol == binding.symbol
-                            && observed.package == binding.package
-                            && observed.declaration_path == module
-                            && observed.declaration_name == name
-                    }))
-                .then_some(binding.component_symbol.as_deref())
-                .flatten()
-            });
+            let mut canonical =
+                root_bindings
+                    .iter()
+                    .map(|entry| &entry.binding)
+                    .filter_map(|binding| {
+                        (binding.declaration_path == module
+                            && binding.declaration_name == name
+                            && bindings.iter().any(|observed| {
+                                observed.component_symbol == binding.component_symbol
+                                    && observed.symbol == binding.symbol
+                                    && observed.package == binding.package
+                                    && observed.declaration_path == module
+                                    && observed.declaration_name == name
+                            }))
+                        .then_some(binding.component_symbol.as_deref())
+                        .flatten()
+                    });
             if let Some(symbol) = canonical.next()
                 && canonical.all(|other| other == symbol)
             {
@@ -924,10 +917,20 @@ fn extend_wildcard_keys(keys: &mut BTreeSet<String>, key: &str, target: &str, pa
     }
 }
 
+type ExportKey<'graph, 'files> = (&'files Path, &'graph str);
+
+struct ReachedBinding<'graph, 'files> {
+    export: ExportKey<'graph, 'files>,
+    binding: PublicBinding<'files>,
+}
+
+type StaticMember<'graph, 'files> = (ExportKey<'graph, 'files>, MemberValue<'files>);
+type CompoundWrites<'graph, 'files> = BTreeMap<&'graph str, Option<StaticMember<'graph, 'files>>>;
+
 struct ExportTraversal<'graph, 'files> {
     modules: &'graph BTreeMap<&'files Path, ModuleExports<'files>>,
     diagnostics: BTreeMap<(&'files Path, u32, String), Diagnostic>,
-    bindings: Vec<PublicBinding<'files>>,
+    bindings: Vec<ReachedBinding<'graph, 'files>>,
     active_namespaces: BTreeSet<&'files Path>,
     resolved: BTreeMap<(&'files Path, &'graph str), Origin<'files, 'graph>>,
     blocked: bool,
@@ -985,10 +988,10 @@ impl<'graph, 'files> ExportTraversal<'graph, 'files> {
                     self.expand_namespace(target, &format!("{prefix}{name}."), package);
                 }
                 Ok(Some(Origin::Declaration {
-                    module,
+                    module: declaration_path,
                     name: local,
                 })) => {
-                    let origin_module = &self.modules[module];
+                    let origin_module = &self.modules[declaration_path];
                     // Standalone default exports keep the legacy component name.
                     let symbol = match (name, prefix.is_empty(), local) {
                         ("default", true, "default") => {
@@ -1000,14 +1003,17 @@ impl<'graph, 'files> ExportTraversal<'graph, 'files> {
                     let component_symbol = (is_pascal_case(symbol)
                         || (name == "default" && !prefix.is_empty()))
                     .then(|| format!("{prefix}{symbol}"));
-                    self.bindings.push(PublicBinding {
-                        symbol: format!("{prefix}{name}"),
-                        component_symbol,
-                        package,
-                        declaration_path: module,
-                        declaration_name: local.to_owned(),
-                        type_declaration: None,
-                        initializer: None,
+                    self.bindings.push(ReachedBinding {
+                        export: (module, name),
+                        binding: PublicBinding {
+                            symbol: format!("{prefix}{name}"),
+                            component_symbol,
+                            package,
+                            declaration_path,
+                            declaration_name: local.to_owned(),
+                            type_declaration: None,
+                            initializer: None,
+                        },
                     });
                 }
                 Err(ambiguity) => {
@@ -1025,13 +1031,102 @@ impl<'graph, 'files> ExportTraversal<'graph, 'files> {
         self.active_namespaces.remove(module);
     }
 
-    fn expand_component_members(&mut self, types: &BTreeMap<(&Path, &str), (&'files Path, &str)>) {
+    fn compound_writes(
+        &self,
+        export: ExportKey<'graph, 'files>,
+    ) -> Option<CompoundWrites<'graph, 'files>> {
+        let &origin @ Origin::Declaration { module, name } = self.resolved.get(&export)? else {
+            return None;
+        };
+        let package = self.modules[module].package_directory;
+        let mut owners = BTreeSet::from([(module, name)]);
+        let mut visited = BTreeSet::new();
+        let mut pending = vec![export];
+        // A local import that is re-exported can attach properties to the same value.
+        // Follow the resolved route so unrelated imports cannot contribute writes.
+        while let Some((path, name)) = pending.pop() {
+            if self.resolved.get(&(path, name)) != Some(&origin) || !visited.insert((path, name)) {
+                continue;
+            }
+            let record = &self.modules[path];
+            let mut follow = |edge: &Edge, name| {
+                if let Some((&path, _)) = edge
+                    .path
+                    .as_deref()
+                    .and_then(|path| self.modules.get_key_value(path))
+                {
+                    pending.push((path, name));
+                }
+            };
+            match record.exports.get(name) {
+                Some(Target::Local(local)) => {
+                    if let Some(Target::Remote {
+                        edge,
+                        name: Some(remote),
+                    }) = record.imports.get(local)
+                    {
+                        if record.package_directory == package {
+                            owners.insert((path, local.as_str()));
+                        }
+                        follow(edge, remote);
+                    }
+                }
+                Some(Target::Remote {
+                    edge,
+                    name: Some(remote),
+                }) => follow(edge, remote),
+                None => {
+                    for edge in &record.stars {
+                        follow(edge, name);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut properties = BTreeMap::new();
+        let mut has_assignments = false;
+        for (path, name) in owners {
+            match self.modules[path].compound.writes(name) {
+                MemberWrites::None => {}
+                MemberWrites::Uncertain => return None,
+                MemberWrites::Static {
+                    assignments,
+                    writes,
+                } => {
+                    has_assignments |= assignments;
+                    for (property, value) in writes {
+                        properties
+                            .entry(property)
+                            .and_modify(|previous| *previous = None)
+                            .or_insert(value.map(|value| ((path, name), value)));
+                    }
+                }
+            }
+        }
+        has_assignments.then_some(properties)
+    }
+
+    fn expand_component_members(
+        &mut self,
+        types: &BTreeMap<(&Path, &str), (&'files Path, &str)>,
+    ) -> Vec<PublicBinding<'files>> {
+        let mut bindings = Vec::with_capacity(self.bindings.len());
         let mut members = Vec::new();
-        for mut binding in std::mem::take(&mut self.bindings) {
+        for ReachedBinding {
+            export,
+            mut binding,
+        } in std::mem::take(&mut self.bindings)
+        {
             let path = binding.declaration_path;
             let name = binding.declaration_name.as_str();
             let record = &self.modules[path];
-            let properties = record.compound.properties(name);
+            binding.type_declaration = types
+                .get(&(path, name))
+                .map(|&(path, name)| (path, name.to_owned()));
+            let properties = binding
+                .component_symbol
+                .as_ref()
+                .and_then(|_| self.compound_writes(export));
             let has_properties = properties.is_some();
             if binding.type_declaration.is_none() && !record.components.contains(name) {
                 let factory = has_properties
@@ -1060,6 +1155,10 @@ impl<'graph, 'files> ExportTraversal<'graph, 'files> {
             }
             if let (Some(parent), Some(properties)) = (&binding.component_symbol, properties) {
                 for (property, value) in properties {
+                    let Some(((path, name), value)) = value else {
+                        continue;
+                    };
+                    let record = &self.modules[path];
                     if !is_pascal_case(property) || !property.chars().all(Ident::is_valid_continue)
                     {
                         continue;
@@ -1133,9 +1232,10 @@ impl<'graph, 'files> ExportTraversal<'graph, 'files> {
                     });
                 }
             }
-            self.bindings.push(binding);
+            bindings.push(binding);
         }
-        self.bindings.extend(members);
+        bindings.extend(members);
+        bindings
     }
 
     fn compound_factory_callback(

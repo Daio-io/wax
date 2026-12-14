@@ -5043,18 +5043,38 @@ fn invalidates_compound_members_after_untracked_member_writes() -> io::Result<()
 #[test]
 fn discovers_compound_members_attached_in_a_reexporting_barrel() -> io::Result<()> {
     let files = [
+        ("src/index.ts", "export * from './barrel';"),
         (
-            "src/index.tsx",
-            "import { Input } from './input'; const Search = () => <input />; Input.Search = Search; export { Input };",
+            "src/barrel.tsx",
+            "import { InternalInput as LocalInput } from './input'; const Search = () => <input />; LocalInput.Search = Search; export { LocalInput as Input };",
         ),
         (
             "src/input.tsx",
-            "export function Input() { return <input />; }",
+            "export function InternalInput() { return <input />; } InternalInput.Clear = () => <button />;",
         ),
     ];
     assert_eq!(
         discover_files(&["src"], &files)?.symbols(),
-        ["Input", "Input.Search"]
+        ["Input", "Input.Clear", "Input.Search"]
+    );
+    Ok(())
+}
+
+#[test]
+fn rejects_conflicting_compound_writes_along_a_reexport_chain() -> io::Result<()> {
+    let files = [
+        (
+            "src/index.tsx",
+            "import { Input } from './input'; Input.Conflict = () => <span />; delete Input.Removed; export { Input };",
+        ),
+        (
+            "src/input.tsx",
+            "export function Input() { return <input />; } Input.Conflict = () => <input />; Input.Removed = () => <input />; Input.Keep = () => <input />;",
+        ),
+    ];
+    assert_eq!(
+        discover_files(&["src"], &files)?.symbols(),
+        ["Input", "Input.Keep"]
     );
     Ok(())
 }

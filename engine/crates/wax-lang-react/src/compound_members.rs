@@ -18,6 +18,12 @@ pub(crate) enum MemberValue<'a> {
     Expression(&'a Expr),
 }
 
+pub(crate) enum MemberWrites<T> {
+    None,
+    Uncertain,
+    Static { assignments: bool, writes: T },
+}
+
 impl MemberValue<'_> {
     pub(crate) fn reference(&self) -> Option<&Ident> {
         match self {
@@ -33,6 +39,7 @@ pub(crate) struct CompoundMembers<'a> {
     aliases: BTreeMap<Id, &'a Ident>,
     reassigned: BTreeSet<Id>,
     owners: BTreeMap<Id, BTreeMap<&'a str, Option<MemberValue<'a>>>>,
+    invalidated: BTreeMap<Id, BTreeSet<String>>,
     dynamic: BTreeSet<Id>,
 }
 
@@ -45,6 +52,7 @@ impl<'a> CompoundMembers<'a> {
             aliases: BTreeMap::new(),
             reassigned: BTreeSet::new(),
             owners: BTreeMap::new(),
+            invalidated: BTreeMap::new(),
             dynamic: BTreeSet::new(),
         };
         let mut assignments = Vec::new();
@@ -99,14 +107,12 @@ impl<'a> CompoundMembers<'a> {
                 _ => {}
             }
         }
-        if !accepted.is_empty() {
-            let aliases = module_aliases(&file.parsed.module);
-            file.parsed.module.visit_with(&mut OtherWrites {
-                members: &mut members,
-                accepted,
-                aliases,
-            });
-        }
+        let aliases = module_aliases(&file.parsed.module);
+        file.parsed.module.visit_with(&mut OtherWrites {
+            members: &mut members,
+            accepted,
+            aliases,
+        });
         members
     }
 
@@ -134,21 +140,39 @@ impl<'a> CompoundMembers<'a> {
         }
     }
 
-    pub(crate) fn properties(
+    pub(crate) fn writes(
         &self,
         name: &str,
-    ) -> Option<impl Iterator<Item = (&str, MemberValue<'a>)>> {
-        let root = (self.alias_root(name)?.into(), self.top_level);
+    ) -> MemberWrites<impl Iterator<Item = (&str, Option<MemberValue<'a>>)>> {
+        let Some(root) = self.alias_root(name) else {
+            return MemberWrites::Uncertain;
+        };
+        let root = (root.into(), self.top_level);
         if self.dynamic.contains(&root) {
-            return None;
+            return MemberWrites::Uncertain;
         }
-        Some(self.owners.get(&root)?.iter().filter_map(|(&name, value)| {
-            let value = (*value)?;
-            if let Some(reference) = value.reference() {
-                self.alias_target(reference.to_id()).ok()?;
-            }
-            Some((name, value))
-        }))
+        let assignments = self.owners.get(&root);
+        let invalidated = self.invalidated.get(&root);
+        if assignments.is_none() && invalidated.is_none() {
+            return MemberWrites::None;
+        }
+        let values = assignments.into_iter().flatten().map(|(&name, value)| {
+            let value = value.filter(|value| {
+                value
+                    .reference()
+                    .is_none_or(|reference| self.alias_target(reference.to_id()).is_ok())
+            });
+            (name, value)
+        });
+        MemberWrites::Static {
+            assignments: assignments.is_some(),
+            writes: values.chain(
+                invalidated
+                    .into_iter()
+                    .flatten()
+                    .map(|name| (name.as_str(), None)),
+            ),
+        }
     }
 
     fn alias_target(&self, mut id: Id) -> Result<Option<&'a Ident>, ()> {
@@ -306,7 +330,11 @@ impl OtherWrites<'_, '_> {
             return;
         };
         let mut id = parent.to_id();
+        let mut visited = BTreeSet::new();
         while let Some(target) = self.aliases.get(&id) {
+            if !visited.insert(id) {
+                return;
+            }
             id = target.clone();
         }
         let Some(owner) = self.members.owner(&Ident {
@@ -317,16 +345,12 @@ impl OtherWrites<'_, '_> {
         }) else {
             return;
         };
-        let property = member_property_key(member);
-        if let Some(property) = property {
-            if let Some(existing) = self
-                .members
-                .owners
-                .get_mut(&owner)
-                .and_then(|members| members.get_mut(property))
-            {
-                *existing = None;
-            }
+        if let Some(property) = member_property_key(member) {
+            self.members
+                .invalidated
+                .entry(owner)
+                .or_default()
+                .insert(property.to_owned());
         } else if member_is_dynamic(member) {
             self.members.dynamic.insert(owner);
         }
