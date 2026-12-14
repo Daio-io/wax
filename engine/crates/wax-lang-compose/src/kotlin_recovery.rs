@@ -3,6 +3,8 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::kotlin_ast::{ParseBudget, ParseTimedOut, syntax_problems_from_tree};
+
 #[allow(dead_code)]
 pub(crate) const MAX_RECOVERY_ATTEMPTS: usize = 64;
 
@@ -119,13 +121,19 @@ struct BalancedDelimiter {
     kind: DelimiterKind,
 }
 
-#[derive(Debug)]
 struct LexedKotlin<'a> {
+    budget: ParseBudget<'a>,
     bytes: &'a [u8],
     token_starts: Vec<usize>,
     matching_delimiters: BTreeMap<usize, usize>,
     delimiters: Vec<BalancedDelimiter>,
     unbalanced_delimiters: Vec<usize>,
+}
+
+impl LexedKotlin<'_> {
+    fn next_significant_index(&self, index: usize) -> Option<usize> {
+        next_significant_index(self.bytes, index, self.budget)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,18 +161,21 @@ pub(crate) fn merge_clean_ranges(mut ranges: Vec<ByteRange>) -> Vec<ByteRange> {
     merged
 }
 
-pub(crate) fn normalize_kotlin_for_parse(source: &str) -> NormalizedKotlinSource {
-    let lexed = lex_kotlin(source);
+pub(crate) fn normalize_kotlin_for_parse(
+    source: &str,
+    budget: ParseBudget<'_>,
+) -> Result<NormalizedKotlinSource, ParseTimedOut> {
+    let lexed = lex_kotlin(source, budget)?;
     let mut transforms = Vec::new();
-    collect_suspend_lambda_transforms(&lexed, &mut transforms);
-    collect_soft_keyword_function_name_transforms(&lexed, &mut transforms);
-    collect_when_guard_transforms(&lexed, &mut transforms);
-    collect_annotated_function_type_transforms(&lexed, &mut transforms);
-    collect_explicit_backing_field_transforms(&lexed, &mut transforms);
-    collect_context_transforms(&lexed, &mut transforms);
-    collect_annotated_type_argument_transforms(&lexed, &mut transforms);
+    collect_suspend_lambda_transforms(&lexed, &mut transforms)?;
+    collect_soft_keyword_function_name_transforms(&lexed, &mut transforms)?;
+    collect_when_guard_transforms(&lexed, &mut transforms)?;
+    collect_annotated_function_type_transforms(&lexed, &mut transforms)?;
+    collect_explicit_backing_field_transforms(&lexed, &mut transforms)?;
+    collect_context_transforms(&lexed, &mut transforms)?;
+    collect_annotated_type_argument_transforms(&lexed, &mut transforms)?;
 
-    let mut selected = select_non_overlapping_transforms(transforms);
+    let mut selected = select_non_overlapping_transforms(transforms, budget)?;
     let mut bytes = source.as_bytes().to_vec();
 
     selected.sort_by_key(|transform| Reverse(transform.source.start));
@@ -173,7 +184,7 @@ pub(crate) fn normalize_kotlin_for_parse(source: &str) -> NormalizedKotlinSource
             bytes[transform.source.end - 1] = b'_';
         }
         for range in &transform.mask_ranges {
-            mask_preserving_lines(&mut bytes, *range);
+            mask_preserving_lines(&mut bytes, *range, budget)?;
         }
     }
 
@@ -188,10 +199,14 @@ pub(crate) fn normalize_kotlin_for_parse(source: &str) -> NormalizedKotlinSource
         .collect::<Vec<_>>();
     regions.sort_by_key(|region| (region.source.start, region.source.end, region.family));
 
-    NormalizedKotlinSource { bytes, regions }
+    budget.check()?;
+    Ok(NormalizedKotlinSource { bytes, regions })
 }
 
-fn lex_kotlin(source: &str) -> LexedKotlin<'_> {
+fn lex_kotlin<'a>(
+    source: &'a str,
+    budget: ParseBudget<'a>,
+) -> Result<LexedKotlin<'a>, ParseTimedOut> {
     let bytes = source.as_bytes();
     let mut token_starts = Vec::new();
     let mut matching_delimiters = BTreeMap::new();
@@ -200,25 +215,29 @@ fn lex_kotlin(source: &str) -> LexedKotlin<'_> {
     let mut unbalanced_delimiters = Vec::new();
 
     let mut index = 0;
+    let poll = budget.periodic();
     while index < bytes.len() {
+        if poll.expired() {
+            budget.check()?;
+        }
         match bytes[index] {
             b'/' if bytes.get(index + 1) == Some(&b'/') => {
-                index = skip_line_comment(bytes, index + 2);
+                index = skip_line_comment(bytes, index + 2, budget);
             }
             b'/' if bytes.get(index + 1) == Some(&b'*') => {
-                index = skip_block_comment(bytes, index + 2);
+                index = skip_block_comment(bytes, index + 2, budget);
             }
             b'"' if bytes.get(index + 1) == Some(&b'"') && bytes.get(index + 2) == Some(&b'"') => {
-                index = skip_triple_quoted_string(bytes, index + 3);
+                index = skip_triple_quoted_string(bytes, index + 3, budget);
             }
             b'"' => {
-                index = skip_quoted_literal(bytes, index + 1, b'"');
+                index = skip_quoted_literal(bytes, index + 1, b'"', budget);
             }
             b'\'' => {
-                index = skip_quoted_literal(bytes, index + 1, b'\'');
+                index = skip_quoted_literal(bytes, index + 1, b'\'', budget);
             }
             b'`' => {
-                index = skip_backticked_identifier(bytes, index + 1);
+                index = skip_backticked_identifier(bytes, index + 1, budget);
             }
             b'(' => {
                 delimiter_stack.push((index, DelimiterKind::Paren));
@@ -268,7 +287,7 @@ fn lex_kotlin(source: &str) -> LexedKotlin<'_> {
                 );
                 index += 1;
             }
-            b'<' if is_probable_angle_open(bytes, index) => {
+            b'<' if is_probable_angle_open(bytes, index, budget) => {
                 delimiter_stack.push((index, DelimiterKind::Angle));
                 index += 1;
             }
@@ -292,6 +311,9 @@ fn lex_kotlin(source: &str) -> LexedKotlin<'_> {
                 token_starts.push(index);
                 index += 1;
                 while index < bytes.len() && is_identifier_byte(bytes[index]) {
+                    if poll.expired() {
+                        budget.check()?;
+                    }
                     index += 1;
                 }
             }
@@ -303,35 +325,38 @@ fn lex_kotlin(source: &str) -> LexedKotlin<'_> {
     unbalanced_delimiters.sort_unstable();
     delimiters.sort_by_key(|delimiter| (delimiter.open, delimiter.close));
 
-    LexedKotlin {
+    budget.check()?;
+    Ok(LexedKotlin {
+        budget,
         bytes,
         token_starts,
         matching_delimiters,
         delimiters,
         unbalanced_delimiters,
-    }
+    })
 }
 
 pub(crate) fn recover_parse_passes(
     parser: &mut tree_sitter::Parser,
     normalized: &[u8],
     primary: &tree_sitter::Tree,
-) -> ParseRecovery {
+    budget: ParseBudget<'_>,
+) -> Result<ParseRecovery, ParseTimedOut> {
     let root = primary.root_node();
     if !root.has_error() {
-        return ParseRecovery {
+        return Ok(ParseRecovery {
             primary_clean: complement_problem_ranges(normalized.len(), &[]),
             recovered: Vec::new(),
             unresolved_problems: Vec::new(),
-        };
+        });
     }
 
-    let mut unresolved_problems = crate::kotlin_ast::syntax_problems_from_tree(root);
+    let mut unresolved_problems = syntax_problems_from_tree(root, budget)?;
     let primary_ranges = unresolved_problems
         .iter()
         .map(|problem| problem.range)
         .collect::<Vec<_>>();
-    let boundaries = safe_recovery_boundaries(normalized);
+    let boundaries = safe_recovery_boundaries(normalized, budget)?;
     let mut working_problems = unresolved_problems.clone();
     let mut recovered = Vec::new();
     let mut tried = BTreeSet::new();
@@ -340,6 +365,7 @@ pub(crate) fn recover_parse_passes(
     let mut recovered_later_source = false;
 
     'recovery: while attempts < MAX_RECOVERY_ATTEMPTS {
+        budget.check()?;
         let Some(problem) = working_problems
             .iter()
             .find(|problem| problem.range.start >= prior_offset)
@@ -353,6 +379,7 @@ pub(crate) fn recover_parse_passes(
             .iter()
             .filter(|boundary| **boundary > problem.range.start)
         {
+            budget.check()?;
             if !tried.insert((problem.range.start, boundary)) {
                 continue;
             }
@@ -365,11 +392,11 @@ pub(crate) fn recover_parse_passes(
             let Some(mask_range) = ByteRange::new(problem.range.start, boundary) else {
                 continue;
             };
-            mask_preserving_lines(&mut masked, mask_range);
-            let Some(tree) = parser.parse(masked.as_slice(), None) else {
+            mask_preserving_lines(&mut masked, mask_range, budget)?;
+            let Some(tree) = budget.parse(parser, &masked)? else {
                 continue;
             };
-            let next_problems = crate::kotlin_ast::syntax_problems_from_tree(tree.root_node());
+            let next_problems = syntax_problems_from_tree(tree.root_node(), budget)?;
             let next_after_boundary = next_problems
                 .iter()
                 .find(|next| next.range.start >= boundary);
@@ -384,7 +411,7 @@ pub(crate) fn recover_parse_passes(
                 next_after_boundary.is_none_or(|next| next.range.start > prior_offset);
             if clean.start >= clean.end
                 || !next_progresses
-                || !contains_named_declaration_or_statement(tree.root_node(), clean)
+                || !contains_named_declaration_or_statement(tree.root_node(), clean, budget)?
             {
                 continue;
             }
@@ -415,35 +442,37 @@ pub(crate) fn recover_parse_passes(
         }
     }
 
-    ParseRecovery {
+    let recovery = ParseRecovery {
         primary_clean: complement_problem_ranges(normalized.len(), &primary_ranges),
         recovered,
         unresolved_problems,
-    }
+    };
+    budget.check()?;
+    Ok(recovery)
 }
 
-fn safe_recovery_boundaries(source: &[u8]) -> Vec<usize> {
+fn safe_recovery_boundaries(
+    source: &[u8],
+    budget: ParseBudget<'_>,
+) -> Result<Vec<usize>, ParseTimedOut> {
     let Ok(source) = std::str::from_utf8(source) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let lexed = lex_kotlin(source);
+    let lexed = lex_kotlin(source, budget)?;
     if !lexed.unbalanced_delimiters.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     let mut boundaries = BTreeSet::new();
     for &token in &lexed.token_starts {
-        let brace_depth = lexed
-            .delimiters
-            .iter()
-            .filter(|delimiter| {
-                delimiter.kind == DelimiterKind::Brace
-                    && delimiter.open < token
-                    && token < delimiter.close
-            })
-            .count();
-        let at_type_member = brace_depth > 0 && is_immediate_type_member(&lexed, token);
-        if (brace_depth == 0 || at_type_member)
+        budget.check()?;
+        let in_brace = lexed.delimiters.iter().any(|delimiter| {
+            delimiter.kind == DelimiterKind::Brace
+                && delimiter.open < token
+                && token < delimiter.close
+        });
+        let at_type_member = in_brace && is_immediate_type_member(&lexed, token);
+        if (!in_brace || at_type_member)
             && [
                 b"class".as_slice(),
                 b"data",
@@ -460,14 +489,15 @@ fn safe_recovery_boundaries(source: &[u8]) -> Vec<usize> {
         {
             boundaries.insert(token);
         }
-        if (brace_depth == 0 || at_type_member)
+        if (!in_brace || at_type_member)
             && let Some(statement_start) =
-                statement_start_after_line_or_semicolon(lexed.bytes, token)
+                statement_start_after_line_or_semicolon(lexed.bytes, token, budget)
         {
             boundaries.insert(statement_start);
         }
     }
-    boundaries.into_iter().collect()
+    budget.check()?;
+    Ok(boundaries.into_iter().collect())
 }
 
 fn is_immediate_type_member(lexed: &LexedKotlin<'_>, token: usize) -> bool {
@@ -484,9 +514,9 @@ fn is_immediate_type_member(lexed: &LexedKotlin<'_>, token: usize) -> bool {
         .token_starts
         .iter()
         .copied()
+        .rev()
         .filter(|candidate| search_start <= *candidate && *candidate < body.start)
         .filter(|candidate| is_top_level_in_range(lexed, *candidate, search_start, body.start))
-        .rev()
         .any(|candidate| {
             starts_with_keyword(lexed.bytes, candidate, b"class")
                 || starts_with_keyword(lexed.bytes, candidate, b"object")
@@ -495,8 +525,16 @@ fn is_immediate_type_member(lexed: &LexedKotlin<'_>, token: usize) -> bool {
         })
 }
 
-fn statement_start_after_line_or_semicolon(bytes: &[u8], token: usize) -> Option<usize> {
-    let newline = bytes[..token].iter().rposition(|byte| *byte == b'\n');
+fn statement_start_after_line_or_semicolon(
+    bytes: &[u8],
+    token: usize,
+    _budget: ParseBudget<'_>,
+) -> Option<usize> {
+    let newline = bytes[..token]
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, byte)| (*byte == b'\n').then_some(index));
     let line_start = newline.map_or(0, |index| index + 1);
     let after_semicolon = bytes[..token]
         .iter()
@@ -509,19 +547,24 @@ fn statement_start_after_line_or_semicolon(bytes: &[u8], token: usize) -> Option
     (after_semicolon || at_line_start).then_some(newline.map_or(token, |index| index + 1))
 }
 
-fn contains_named_declaration_or_statement(root: tree_sitter::Node<'_>, clean: ByteRange) -> bool {
+fn contains_named_declaration_or_statement(
+    root: tree_sitter::Node<'_>,
+    clean: ByteRange,
+    budget: ParseBudget<'_>,
+) -> Result<bool, ParseTimedOut> {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
+        budget.check()?;
         if node.is_named()
             && clean.contains_node(node)
             && (node.kind().ends_with("_declaration") || node.kind().ends_with("_statement"))
         {
-            return true;
+            return Ok(true);
         }
         let mut cursor = node.walk();
         stack.extend(node.named_children(&mut cursor));
     }
-    false
+    Ok(false)
 }
 
 fn complement_problem_ranges(source_len: usize, problems: &[ByteRange]) -> Vec<ByteRange> {
@@ -565,14 +608,18 @@ fn close_delimiter(
     }
 }
 
-fn collect_suspend_lambda_transforms(lexed: &LexedKotlin<'_>, out: &mut Vec<RecoveryTransform>) {
+fn collect_suspend_lambda_transforms(
+    lexed: &LexedKotlin<'_>,
+    out: &mut Vec<RecoveryTransform>,
+) -> Result<(), ParseTimedOut> {
     for &token_start in &lexed.token_starts {
+        lexed.budget.check()?;
         if !starts_with_keyword(lexed.bytes, token_start, b"suspend") {
             continue;
         }
 
         let keyword_end = token_start + "suspend".len();
-        let Some(block_start) = next_significant_index(lexed.bytes, keyword_end) else {
+        let Some(block_start) = lexed.next_significant_index(keyword_end) else {
             continue;
         };
         if lexed.bytes.get(block_start) != Some(&b'{') {
@@ -598,19 +645,23 @@ fn collect_suspend_lambda_transforms(lexed: &LexedKotlin<'_>, out: &mut Vec<Reco
             mask_ranges: vec![mask],
         });
     }
+    lexed.budget.check()
 }
 
 fn collect_soft_keyword_function_name_transforms(
     lexed: &LexedKotlin<'_>,
     out: &mut Vec<RecoveryTransform>,
-) {
+) -> Result<(), ParseTimedOut> {
     for (token_index, &token_start) in lexed.token_starts.iter().enumerate() {
+        lexed.budget.check()?;
         if !starts_with_keyword(lexed.bytes, token_start, b"suspend") {
             continue;
         }
 
         let keyword_end = token_start + "suspend".len();
-        if next_significant_index(lexed.bytes, keyword_end).and_then(|index| lexed.bytes.get(index))
+        if lexed
+            .next_significant_index(keyword_end)
+            .and_then(|index| lexed.bytes.get(index))
             != Some(&b'(')
         {
             continue;
@@ -619,6 +670,7 @@ fn collect_soft_keyword_function_name_transforms(
             .iter()
             .rev()
             .copied()
+            .take_while(|_| !lexed.budget.expired())
             .find(|start| starts_with_keyword(lexed.bytes, *start, b"fun"))
         else {
             continue;
@@ -638,11 +690,11 @@ fn collect_soft_keyword_function_name_transforms(
             mask_ranges: Vec::new(),
         });
     }
+    lexed.budget.check()
 }
 
 fn function_name_follows_fun(lexed: &LexedKotlin<'_>, fun_start: usize, name_start: usize) -> bool {
-    let Some(mut prefix_start) = next_significant_index(lexed.bytes, fun_start + "fun".len())
-    else {
+    let Some(mut prefix_start) = lexed.next_significant_index(fun_start + "fun".len()) else {
         return false;
     };
     if lexed.bytes.get(prefix_start) == Some(&b'<') {
@@ -650,7 +702,7 @@ fn function_name_follows_fun(lexed: &LexedKotlin<'_>, fun_start: usize, name_sta
         else {
             return false;
         };
-        let Some(next) = next_significant_index(lexed.bytes, type_parameters_end + 1) else {
+        let Some(next) = lexed.next_significant_index(type_parameters_end + 1) else {
             return false;
         };
         prefix_start = next;
@@ -668,7 +720,7 @@ fn function_name_follows_fun(lexed: &LexedKotlin<'_>, fun_start: usize, name_sta
 fn extension_receiver_prefix_is_valid(lexed: &LexedKotlin<'_>, start: usize, end: usize) -> bool {
     let mut last = None;
     let mut index = start;
-    while index < end {
+    while index < end && !lexed.budget.expired() {
         if let Some(close) = lexed.matching_delimiters.get(&index).copied()
             && close < end
         {
@@ -679,10 +731,10 @@ fn extension_receiver_prefix_is_valid(lexed: &LexedKotlin<'_>, start: usize, end
         match lexed.bytes[index] {
             byte if byte.is_ascii_whitespace() => index += 1,
             b'/' if lexed.bytes.get(index + 1) == Some(&b'/') => {
-                index = skip_line_comment(lexed.bytes, index + 2);
+                index = skip_line_comment(lexed.bytes, index + 2, lexed.budget);
             }
             b'/' if lexed.bytes.get(index + 1) == Some(&b'*') => {
-                index = skip_block_comment(lexed.bytes, index + 2);
+                index = skip_block_comment(lexed.bytes, index + 2, lexed.budget);
             }
             b'{' | b'}' | b'=' | b';' => return false,
             byte => {
@@ -694,13 +746,18 @@ fn extension_receiver_prefix_is_valid(lexed: &LexedKotlin<'_>, start: usize, end
     last == Some(b'.')
 }
 
-fn collect_when_guard_transforms(lexed: &LexedKotlin<'_>, out: &mut Vec<RecoveryTransform>) {
+fn collect_when_guard_transforms(
+    lexed: &LexedKotlin<'_>,
+    out: &mut Vec<RecoveryTransform>,
+) -> Result<(), ParseTimedOut> {
     for &token_start in &lexed.token_starts {
+        lexed.budget.check()?;
         let Some((body_open, body_close)) = when_body_range(lexed, token_start) else {
             continue;
         };
 
         for &inner_start in &lexed.token_starts {
+            lexed.budget.check()?;
             if inner_start <= body_open || inner_start >= body_close {
                 continue;
             }
@@ -724,7 +781,7 @@ fn collect_when_guard_transforms(lexed: &LexedKotlin<'_>, out: &mut Vec<Recovery
             let Some(arrow) = find_top_level_arrow(lexed, inner_start, body_close) else {
                 continue;
             };
-            let Some(body_start) = next_significant_index(lexed.bytes, arrow + 2) else {
+            let Some(body_start) = lexed.next_significant_index(arrow + 2) else {
                 continue;
             };
             let body_end = expression_end(lexed, body_start, body_close);
@@ -747,18 +804,19 @@ fn collect_when_guard_transforms(lexed: &LexedKotlin<'_>, out: &mut Vec<Recovery
             });
         }
     }
+    lexed.budget.check()
 }
 
 fn when_body_range(lexed: &LexedKotlin<'_>, when_start: usize) -> Option<(usize, usize)> {
     if !starts_with_keyword(lexed.bytes, when_start, b"when") {
         return None;
     }
-    let condition_open = next_significant_index(lexed.bytes, when_start + "when".len())?;
+    let condition_open = lexed.next_significant_index(when_start + "when".len())?;
     if lexed.bytes.get(condition_open) != Some(&b'(') {
         return None;
     }
     let condition_close = lexed.matching_delimiters.get(&condition_open).copied()?;
-    let body_open = next_significant_index(lexed.bytes, condition_close + 1)?;
+    let body_open = lexed.next_significant_index(condition_close + 1)?;
     if lexed.bytes.get(body_open) != Some(&b'{') {
         return None;
     }
@@ -769,8 +827,9 @@ fn when_body_range(lexed: &LexedKotlin<'_>, when_start: usize) -> Option<(usize,
 fn collect_annotated_function_type_transforms(
     lexed: &LexedKotlin<'_>,
     out: &mut Vec<RecoveryTransform>,
-) {
+) -> Result<(), ParseTimedOut> {
     for &token_start in &lexed.token_starts {
+        lexed.budget.check()?;
         if !starts_with_keyword(lexed.bytes, token_start, b"Composable")
             || token_start == 0
             || lexed.bytes[token_start - 1] != b'@'
@@ -779,8 +838,7 @@ fn collect_annotated_function_type_transforms(
         }
 
         let annotation_start = token_start - 1;
-        let Some(type_open) = next_significant_index(lexed.bytes, token_start + "Composable".len())
-        else {
+        let Some(type_open) = lexed.next_significant_index(token_start + "Composable".len()) else {
             continue;
         };
         if lexed.bytes.get(type_open) != Some(&b'(') {
@@ -789,8 +847,9 @@ fn collect_annotated_function_type_transforms(
         let Some(type_close) = lexed.matching_delimiters.get(&type_open).copied() else {
             continue;
         };
-        let direct_outer_arrow =
-            next_significant_index(lexed.bytes, type_close + 1).filter(|index| {
+        let direct_outer_arrow = lexed
+            .next_significant_index(type_close + 1)
+            .filter(|index| {
                 lexed.bytes.get(*index) == Some(&b'-') && lexed.bytes.get(*index + 1) == Some(&b'>')
             });
 
@@ -804,10 +863,12 @@ fn collect_annotated_function_type_transforms(
             if find_top_level_arrow(lexed, type_open + 1, type_close).is_none() {
                 continue;
             }
-            let source_end = if next_significant_index(lexed.bytes, type_close + 1)
+            let source_end = if lexed
+                .next_significant_index(type_close + 1)
                 .is_some_and(|index| lexed.bytes[index] == b'?')
             {
-                next_significant_index(lexed.bytes, type_close + 1)
+                lexed
+                    .next_significant_index(type_close + 1)
                     .map_or(type_close + 1, |index| index + 1)
             } else {
                 type_close + 1
@@ -836,13 +897,15 @@ fn collect_annotated_function_type_transforms(
             mask_ranges,
         });
     }
+    lexed.budget.check()
 }
 
 fn collect_explicit_backing_field_transforms(
     lexed: &LexedKotlin<'_>,
     out: &mut Vec<RecoveryTransform>,
-) {
+) -> Result<(), ParseTimedOut> {
     for &token_start in &lexed.token_starts {
+        lexed.budget.check()?;
         if !starts_with_keyword(lexed.bytes, token_start, b"field")
             || first_non_whitespace_on_line(lexed.bytes, token_start) != token_start
         {
@@ -860,7 +923,7 @@ fn collect_explicit_backing_field_transforms(
         let Some(equal_index) = find_top_level_byte(lexed, token_start, statement_end, b'=') else {
             continue;
         };
-        let Some(initializer_start) = next_significant_index(lexed.bytes, equal_index + 1) else {
+        let Some(initializer_start) = lexed.next_significant_index(equal_index + 1) else {
             continue;
         };
         if initializer_start >= statement_end
@@ -887,15 +950,20 @@ fn collect_explicit_backing_field_transforms(
             mask_ranges: vec![mask],
         });
     }
+    lexed.budget.check()
 }
 
-fn collect_context_transforms(lexed: &LexedKotlin<'_>, out: &mut Vec<RecoveryTransform>) {
+fn collect_context_transforms(
+    lexed: &LexedKotlin<'_>,
+    out: &mut Vec<RecoveryTransform>,
+) -> Result<(), ParseTimedOut> {
     for &token_start in &lexed.token_starts {
+        lexed.budget.check()?;
         if !starts_with_keyword(lexed.bytes, token_start, b"context") {
             continue;
         }
 
-        let Some(open) = next_significant_index(lexed.bytes, token_start + "context".len()) else {
+        let Some(open) = lexed.next_significant_index(token_start + "context".len()) else {
             continue;
         };
         if lexed.bytes.get(open) != Some(&b'(') {
@@ -913,12 +981,14 @@ fn collect_context_transforms(lexed: &LexedKotlin<'_>, out: &mut Vec<RecoveryTra
         let mut saw_parameter = false;
         let mut valid = true;
         for item in items {
+            lexed.budget.check()?;
             if let Some(colon) = find_top_level_byte(lexed, item.start, item.end, b':') {
-                let Some(name) = context_parameter_name(lexed.bytes, item, colon) else {
+                let Some(name) = context_parameter_name(lexed.bytes, item, colon, lexed.budget)
+                else {
                     valid = false;
                     break;
                 };
-                if !has_context_type(lexed.bytes, colon + 1, item.end) {
+                if !has_context_type(lexed.bytes, colon + 1, item.end, lexed.budget) {
                     valid = false;
                     break;
                 }
@@ -930,7 +1000,7 @@ fn collect_context_transforms(lexed: &LexedKotlin<'_>, out: &mut Vec<RecoveryTra
                     break;
                 };
                 mask_ranges.push(colon_mask);
-            } else if !has_context_type(lexed.bytes, item.start, item.end) {
+            } else if !has_context_type(lexed.bytes, item.start, item.end, lexed.budget) {
                 valid = false;
                 break;
             }
@@ -958,13 +1028,15 @@ fn collect_context_transforms(lexed: &LexedKotlin<'_>, out: &mut Vec<RecoveryTra
             mask_ranges,
         });
     }
+    lexed.budget.check()
 }
 
 fn collect_annotated_type_argument_transforms(
     lexed: &LexedKotlin<'_>,
     out: &mut Vec<RecoveryTransform>,
-) {
+) -> Result<(), ParseTimedOut> {
     for &token_start in &lexed.token_starts {
+        lexed.budget.check()?;
         if lexed.bytes.get(token_start) != Some(&b'@') {
             continue;
         }
@@ -981,7 +1053,7 @@ fn collect_annotated_type_argument_transforms(
         let Some(annotation_end) = annotation_token_end(lexed.bytes, annotation_start) else {
             continue;
         };
-        let next = next_significant_index(lexed.bytes, annotation_end);
+        let next = lexed.next_significant_index(annotation_end);
         let mask_end = match next {
             Some(open) if lexed.bytes[open] == b'(' => {
                 let Some(close) = lexed.matching_delimiters.get(&open).copied() else {
@@ -994,7 +1066,7 @@ fn collect_annotated_type_argument_transforms(
             }
             _ => annotation_end,
         };
-        let Some(type_start) = next_significant_index(lexed.bytes, mask_end) else {
+        let Some(type_start) = lexed.next_significant_index(mask_end) else {
             continue;
         };
         if type_start >= angle_range.end - 1
@@ -1005,9 +1077,7 @@ fn collect_annotated_type_argument_transforms(
             continue;
         }
         let trailing_comma = find_top_level_byte(lexed, type_start, angle_range.end - 1, b',')
-            .filter(|comma| {
-                next_significant_index(lexed.bytes, *comma + 1) == Some(angle_range.end - 1)
-            });
+            .filter(|comma| lexed.next_significant_index(*comma + 1) == Some(angle_range.end - 1));
         let source_end = trailing_comma.map_or(mask_end, |comma| comma + 1);
         let Some(annotation_mask) = ByteRange::new(annotation_start, mask_end) else {
             continue;
@@ -1030,11 +1100,13 @@ fn collect_annotated_type_argument_transforms(
             mask_ranges,
         });
     }
+    lexed.budget.check()
 }
 
 fn select_non_overlapping_transforms(
     mut transforms: Vec<RecoveryTransform>,
-) -> Vec<RecoveryTransform> {
+    budget: ParseBudget<'_>,
+) -> Result<Vec<RecoveryTransform>, ParseTimedOut> {
     // Prefer initializer-bearing transforms so nested annotated function types keep the
     // outer ComposableLambda body when an inner parameter type also matches. Among peers,
     // keep the shorter (more specific) span. Overlapping losers still contribute their
@@ -1051,7 +1123,9 @@ fn select_non_overlapping_transforms(
 
     let mut selected: Vec<RecoveryTransform> = Vec::new();
     'candidate: for transform in transforms {
+        budget.check()?;
         for existing in &mut selected {
+            budget.check()?;
             if transform.source.start < existing.source.end
                 && existing.source.start < transform.source.end
             {
@@ -1062,23 +1136,31 @@ fn select_non_overlapping_transforms(
         selected.push(transform);
     }
 
-    selected
+    Ok(selected)
 }
 
-fn mask_preserving_lines(bytes: &mut [u8], range: ByteRange) {
-    for byte in &mut bytes[range.start..range.end] {
-        if *byte != b'\n' && *byte != b'\r' {
-            *byte = b' ';
+fn mask_preserving_lines(
+    bytes: &mut [u8],
+    range: ByteRange,
+    budget: ParseBudget<'_>,
+) -> Result<(), ParseTimedOut> {
+    for chunk in bytes[range.start..range.end].chunks_mut(1024) {
+        budget.check()?;
+        for byte in chunk {
+            if *byte != b'\n' && *byte != b'\r' {
+                *byte = b' ';
+            }
         }
     }
+    Ok(())
 }
 
-fn is_probable_angle_open(bytes: &[u8], index: usize) -> bool {
-    let Some(previous) = previous_non_whitespace_byte(bytes, index) else {
+fn is_probable_angle_open(bytes: &[u8], index: usize, budget: ParseBudget<'_>) -> bool {
+    let Some(previous) = previous_non_whitespace_byte(bytes, index, budget) else {
         return false;
     };
     let Some(next) =
-        next_significant_index(bytes, index + 1).and_then(|next| bytes.get(next).copied())
+        next_significant_index(bytes, index + 1, budget).and_then(|next| bytes.get(next).copied())
     else {
         return false;
     };
@@ -1104,15 +1186,19 @@ fn annotation_token_end(bytes: &[u8], start: usize) -> Option<usize> {
     (index > start + 1).then_some(index)
 }
 
-fn next_significant_index(bytes: &[u8], mut index: usize) -> Option<usize> {
-    while index < bytes.len() {
+fn next_significant_index(
+    bytes: &[u8],
+    mut index: usize,
+    budget: ParseBudget<'_>,
+) -> Option<usize> {
+    while index < bytes.len() && !budget.expired() {
         match bytes[index] {
             byte if byte.is_ascii_whitespace() => index += 1,
             b'/' if bytes.get(index + 1) == Some(&b'/') => {
-                index = skip_line_comment(bytes, index + 2);
+                index = skip_line_comment(bytes, index + 2, budget);
             }
             b'/' if bytes.get(index + 1) == Some(&b'*') => {
-                index = skip_block_comment(bytes, index + 2);
+                index = skip_block_comment(bytes, index + 2, budget);
             }
             _ => return Some(index),
         }
@@ -1120,20 +1206,21 @@ fn next_significant_index(bytes: &[u8], mut index: usize) -> Option<usize> {
     None
 }
 
-fn previous_non_whitespace_byte(bytes: &[u8], index: usize) -> Option<u8> {
+fn previous_non_whitespace_byte(bytes: &[u8], index: usize, budget: ParseBudget<'_>) -> Option<u8> {
     let mut cursor = index.checked_sub(1)?;
-    loop {
+    while !budget.expired() {
         let byte = *bytes.get(cursor)?;
         if !byte.is_ascii_whitespace() {
             return Some(byte);
         }
         cursor = cursor.checked_sub(1)?;
     }
+    None
 }
 
 fn find_top_level_arrow(lexed: &LexedKotlin<'_>, start: usize, end: usize) -> Option<usize> {
     let mut index = start;
-    while index + 1 < end {
+    while index + 1 < end && !lexed.budget.expired() {
         if let Some(close) = lexed.matching_delimiters.get(&index).copied()
             && close < end
         {
@@ -1155,7 +1242,7 @@ fn find_top_level_byte(
     needle: u8,
 ) -> Option<usize> {
     let mut index = start;
-    while index < end {
+    while index < end && !lexed.budget.expired() {
         if let Some(close) = lexed.matching_delimiters.get(&index).copied()
             && close < end
         {
@@ -1178,6 +1265,9 @@ fn is_top_level_in_range(
 ) -> bool {
     let mut cursor = range_start;
     while cursor < index {
+        if lexed.budget.expired() {
+            return false;
+        }
         if let Some(close) = lexed.matching_delimiters.get(&cursor).copied()
             && close < range_end
         {
@@ -1196,7 +1286,7 @@ fn split_top_level_items(lexed: &LexedKotlin<'_>, start: usize, end: usize) -> V
     let mut items = Vec::new();
     let mut item_start = skip_ascii_whitespace(lexed.bytes, start);
     let mut index = item_start;
-    while index < end {
+    while index < end && !lexed.budget.expired() {
         if let Some(close) = lexed.matching_delimiters.get(&index).copied()
             && close < end
         {
@@ -1223,8 +1313,13 @@ fn split_top_level_items(lexed: &LexedKotlin<'_>, start: usize, end: usize) -> V
     items
 }
 
-fn context_parameter_name(bytes: &[u8], item: ByteRange, colon: usize) -> Option<ByteRange> {
-    let start = next_significant_index(bytes, item.start)?;
+fn context_parameter_name(
+    bytes: &[u8],
+    item: ByteRange,
+    colon: usize,
+    budget: ParseBudget<'_>,
+) -> Option<ByteRange> {
+    let start = next_significant_index(bytes, item.start, budget)?;
     if start >= colon || !is_identifier_start_byte(*bytes.get(start)?) {
         return None;
     }
@@ -1233,13 +1328,13 @@ fn context_parameter_name(bytes: &[u8], item: ByteRange, colon: usize) -> Option
     while end < colon && is_identifier_byte(bytes[end]) {
         end += 1;
     }
-    (next_significant_index(bytes, end) == Some(colon))
+    (next_significant_index(bytes, end, budget) == Some(colon))
         .then(|| ByteRange::new(start, end))
         .flatten()
 }
 
-fn has_context_type(bytes: &[u8], start: usize, end: usize) -> bool {
-    next_significant_index(bytes, start).is_some_and(|type_start| {
+fn has_context_type(bytes: &[u8], start: usize, end: usize, budget: ParseBudget<'_>) -> bool {
+    next_significant_index(bytes, start, budget).is_some_and(|type_start| {
         type_start < end
             && (bytes[type_start] == b'@'
                 || bytes[type_start] == b'('
@@ -1255,6 +1350,7 @@ fn smallest_enclosing_delimiter(
     lexed
         .delimiters
         .iter()
+        .take_while(|_| !lexed.budget.expired())
         .filter(|delimiter| {
             delimiter.kind == kind && delimiter.open < index && index < delimiter.close
         })
@@ -1274,9 +1370,10 @@ fn enclosing_class_or_object_body(lexed: &LexedKotlin<'_>, index: usize) -> Opti
         .token_starts
         .iter()
         .copied()
+        .rev()
+        .take_while(|_| !lexed.budget.expired())
         .filter(|token| search_start <= *token && *token < body.start)
         .filter(|token| is_top_level_in_range(lexed, *token, search_start, body.start))
-        .rev()
         .find(|token| {
             starts_with_keyword(lexed.bytes, *token, b"class")
                 || starts_with_keyword(lexed.bytes, *token, b"object")
@@ -1293,11 +1390,12 @@ fn preceding_property_start(
         .token_starts
         .iter()
         .copied()
+        .rev()
+        .take_while(|_| !lexed.budget.expired())
         .filter(|token| class_body.start < *token && *token < field_start)
         .filter(|token| {
             is_top_level_in_range(lexed, *token, class_body.start + 1, class_body.end - 1)
         })
-        .rev()
         .find(|token| {
             starts_with_keyword(lexed.bytes, *token, b"val")
                 || starts_with_keyword(lexed.bytes, *token, b"var")
@@ -1342,7 +1440,7 @@ fn has_safe_initializer_boundary(
 
 fn lambda_initializer_body(lexed: &LexedKotlin<'_>, source_end: usize) -> Option<ByteRange> {
     let equal_index = find_lambda_initializer_equal(lexed, source_end)?;
-    let body_start = next_significant_index(lexed.bytes, equal_index + 1)?;
+    let body_start = lexed.next_significant_index(equal_index + 1)?;
     if lexed.bytes.get(body_start) != Some(&b'{') {
         return None;
     }
@@ -1354,7 +1452,7 @@ fn lambda_initializer_body(lexed: &LexedKotlin<'_>, source_end: usize) -> Option
 fn find_lambda_initializer_equal(lexed: &LexedKotlin<'_>, source_end: usize) -> Option<usize> {
     let mut index = source_end;
     loop {
-        let next = next_significant_index(lexed.bytes, index)?;
+        let next = lexed.next_significant_index(index)?;
         match lexed.bytes[next] {
             b'=' if lexed.bytes.get(next + 1) != Some(&b'=') => return Some(next),
             // Not a type continuation — declaration ended without an expression-body lambda.
@@ -1407,7 +1505,7 @@ fn expression_end(lexed: &LexedKotlin<'_>, start: usize, limit: usize) -> usize 
     }
 
     let mut index = start;
-    while index < limit {
+    while index < limit && !lexed.budget.expired() {
         if let Some(close) = lexed.matching_delimiters.get(&index).copied()
             && close < limit
         {
@@ -1469,16 +1567,18 @@ fn skip_ascii_whitespace(bytes: &[u8], mut index: usize) -> usize {
     index
 }
 
-fn skip_line_comment(bytes: &[u8], mut index: usize) -> usize {
-    while index < bytes.len() && bytes[index] != b'\n' {
+fn skip_line_comment(bytes: &[u8], mut index: usize, budget: ParseBudget<'_>) -> usize {
+    let poll = budget.periodic();
+    while index < bytes.len() && bytes[index] != b'\n' && !poll.expired() {
         index += 1;
     }
     index
 }
 
-fn skip_block_comment(bytes: &[u8], mut index: usize) -> usize {
+fn skip_block_comment(bytes: &[u8], mut index: usize, budget: ParseBudget<'_>) -> usize {
     let mut depth = 1_u32;
-    while index < bytes.len() {
+    let poll = budget.periodic();
+    while index < bytes.len() && !poll.expired() {
         match (bytes.get(index), bytes.get(index + 1)) {
             (Some(b'/'), Some(b'*')) => {
                 depth = depth.saturating_add(1);
@@ -1497,8 +1597,9 @@ fn skip_block_comment(bytes: &[u8], mut index: usize) -> usize {
     index
 }
 
-fn skip_triple_quoted_string(bytes: &[u8], mut index: usize) -> usize {
-    while index + 2 < bytes.len() {
+fn skip_triple_quoted_string(bytes: &[u8], mut index: usize, budget: ParseBudget<'_>) -> usize {
+    let poll = budget.periodic();
+    while index + 2 < bytes.len() && !poll.expired() {
         if bytes[index] == b'"' && bytes[index + 1] == b'"' && bytes[index + 2] == b'"' {
             return index + 3;
         }
@@ -1507,8 +1608,14 @@ fn skip_triple_quoted_string(bytes: &[u8], mut index: usize) -> usize {
     bytes.len()
 }
 
-fn skip_quoted_literal(bytes: &[u8], mut index: usize, delimiter: u8) -> usize {
-    while index < bytes.len() {
+fn skip_quoted_literal(
+    bytes: &[u8],
+    mut index: usize,
+    delimiter: u8,
+    budget: ParseBudget<'_>,
+) -> usize {
+    let poll = budget.periodic();
+    while index < bytes.len() && !poll.expired() {
         match bytes[index] {
             b'\\' => index = index.saturating_add(2),
             byte if byte == delimiter => return index + 1,
@@ -1518,8 +1625,9 @@ fn skip_quoted_literal(bytes: &[u8], mut index: usize, delimiter: u8) -> usize {
     bytes.len()
 }
 
-fn skip_backticked_identifier(bytes: &[u8], mut index: usize) -> usize {
-    while index < bytes.len() {
+fn skip_backticked_identifier(bytes: &[u8], mut index: usize, budget: ParseBudget<'_>) -> usize {
+    let poll = budget.periodic();
+    while index < bytes.len() && !poll.expired() {
         if bytes[index] == b'`' {
             return index + 1;
         }
@@ -1543,7 +1651,8 @@ mod tests {
         let tree = parser.parse(source, None).expect("Kotlin parse");
 
         assert!(!tree.root_node().has_error());
-        let recovery = recover_parse_passes(&mut parser, source, &tree);
+        let recovery =
+            recover_parse_passes(&mut parser, source, &tree, Default::default()).unwrap();
 
         assert_eq!(
             recovery.primary_clean,
@@ -1635,7 +1744,7 @@ mod tests {
     #[test]
     fn known_valid_syntax_fixtures_are_byte_preserving_and_sorted() {
         for &(file, source, _) in FIXTURES {
-            let normalized = normalize_kotlin_for_parse(source);
+            let normalized = normalize_kotlin_for_parse(source, Default::default()).unwrap();
             let tree = parse(&normalized);
 
             assert_eq!(normalized.bytes.len(), source.len(), "{file}");
@@ -1697,7 +1806,9 @@ mod tests {
 
     #[test]
     fn trailing_comma_fixture_requires_no_known_region() {
-        let normalized = normalize_kotlin_for_parse(fixture_source("WhenTrailingComma.kt"));
+        let normalized =
+            normalize_kotlin_for_parse(fixture_source("WhenTrailingComma.kt"), Default::default())
+                .unwrap();
 
         assert!(
             normalized.regions.is_empty(),
@@ -1708,7 +1819,7 @@ mod tests {
     #[test]
     fn annotated_type_argument_preserves_its_type_and_masks_its_trailing_comma() {
         let source = fixture_source("AnnotatedTypeArgument.kt");
-        let normalized = normalize_kotlin_for_parse(source);
+        let normalized = normalize_kotlin_for_parse(source, Default::default()).unwrap();
         let annotation_start = source
             .find("@Serializable(with = ItemSerializer::class)")
             .expect("type-use annotation");
@@ -1747,7 +1858,7 @@ mod tests {
             "fun host(content: @Composable (onDone: () -> Unit, onCancel: () -> Unit) -> Unit) {}\n",
             "fun host(content: @Composable (onDone: (() -> Unit)?) -> Unit) {}\n",
         ] {
-            let normalized = normalize_kotlin_for_parse(source);
+            let normalized = normalize_kotlin_for_parse(source, Default::default()).unwrap();
             let tree = parse(&normalized);
 
             assert_eq!(normalized.bytes, source.as_bytes(), "{source}");
@@ -1791,7 +1902,7 @@ mod tests {
                 "}\n",
             ),
         ] {
-            let normalized = normalize_kotlin_for_parse(source);
+            let normalized = normalize_kotlin_for_parse(source, Default::default()).unwrap();
             let tree = parse(&normalized);
             let body_start = source.find("{ onDone ->").expect("lambda body");
             let body_end = source.rfind('}').expect("lambda end") + 1;
@@ -1825,7 +1936,7 @@ mod tests {
             "abstract val content: @Composable (onDone: () -> Unit) -> Unit\n",
             "val unrelated = { PrimaryButton(onClick = {}) }\n",
         );
-        let normalized = normalize_kotlin_for_parse(source);
+        let normalized = normalize_kotlin_for_parse(source, Default::default()).unwrap();
 
         assert_eq!(normalized.regions.len(), 1);
         assert_eq!(normalized.regions[0].body, None);
@@ -1843,7 +1954,7 @@ mod tests {
             "    child()\n",
             "}\n",
         );
-        let normalized = normalize_kotlin_for_parse(source);
+        let normalized = normalize_kotlin_for_parse(source, Default::default()).unwrap();
         let body_start = source.find("{ child ->").expect("lambda body");
         let body_end = source.rfind('}').expect("lambda end") + 1;
 
@@ -1870,7 +1981,7 @@ mod tests {
             "    child {}\n",
             "}\n",
         );
-        let normalized = normalize_kotlin_for_parse(source);
+        let normalized = normalize_kotlin_for_parse(source, Default::default()).unwrap();
         let tree = parse(&normalized);
         let body_start = source.find("{ child ->").expect("lambda body");
         let body_end = source.rfind('}').expect("lambda end") + 1;
@@ -1906,7 +2017,7 @@ mod tests {
     #[test]
     fn redundant_wrapper_annotated_function_type_still_masks_only_wrapper() {
         let source = "val content: @Composable (() -> Unit) = {}\n";
-        let normalized = normalize_kotlin_for_parse(source);
+        let normalized = normalize_kotlin_for_parse(source, Default::default()).unwrap();
 
         assert_ne!(normalized.bytes, source.as_bytes());
         assert_eq!(
@@ -1923,7 +2034,7 @@ mod tests {
             "class Holder {\n    field = MutableStateFlow(emptyList())\n}\n",
             "class Holder {\n    val state: StateFlow<Item>\n        field = MutableStateFlow(\n}\n",
         ] {
-            let normalized = normalize_kotlin_for_parse(source);
+            let normalized = normalize_kotlin_for_parse(source, Default::default()).unwrap();
 
             assert_eq!(normalized.bytes, source.as_bytes(), "{source}");
             assert!(normalized.regions.is_empty(), "{source}");
@@ -1939,7 +2050,7 @@ val character = '@'
 /* when (item) { is Item if enabled -> Unit } */
 "#;
 
-        let normalized = normalize_kotlin_for_parse(source);
+        let normalized = normalize_kotlin_for_parse(source, Default::default()).unwrap();
 
         assert_eq!(normalized.bytes, source.as_bytes());
         assert!(normalized.regions.is_empty());
@@ -1952,7 +2063,7 @@ val character = '@'
             "context(itemScope:)\nfun Screen() = Unit\n",
             "context(itemScope.value: ItemScope)\nfun Screen() = Unit\n",
         ] {
-            let normalized = normalize_kotlin_for_parse(source);
+            let normalized = normalize_kotlin_for_parse(source, Default::default()).unwrap();
 
             assert_eq!(normalized.bytes, source.as_bytes(), "{source}");
             assert!(normalized.regions.is_empty(), "{source}");
@@ -1963,7 +2074,7 @@ val character = '@'
     fn context_parameter_masks_only_the_identifier_and_colon() {
         let source = "context(itemScope /* preserved */ : ItemScope)\nfun Screen() = Unit\n";
 
-        let normalized = normalize_kotlin_for_parse(source);
+        let normalized = normalize_kotlin_for_parse(source, Default::default()).unwrap();
         let comment_start = source.find("/* preserved */").expect("comment");
         let comment_end = comment_start + "/* preserved */".len();
 
@@ -1979,7 +2090,7 @@ val character = '@'
     fn annotated_type_argument_requires_a_following_type() {
         let source = "val items: List<@Serializable(with = ItemSerializer::class)>\n";
 
-        let normalized = normalize_kotlin_for_parse(source);
+        let normalized = normalize_kotlin_for_parse(source, Default::default()).unwrap();
 
         assert_eq!(normalized.bytes, source.as_bytes());
         assert!(normalized.regions.is_empty());
@@ -1987,7 +2098,9 @@ val character = '@'
 
     #[test]
     fn context_receiver_fixture_records_region_without_masking() {
-        let normalized = normalize_kotlin_for_parse(fixture_source("ContextReceiver.kt"));
+        let normalized =
+            normalize_kotlin_for_parse(fixture_source("ContextReceiver.kt"), Default::default())
+                .unwrap();
 
         assert!(
             normalized
@@ -2002,7 +2115,7 @@ val character = '@'
     fn soft_keyword_function_name_parses_cleanly_after_normalization() {
         let source = "class Controller {\n    fun suspend() {}\n}\n";
 
-        let normalized = normalize_kotlin_for_parse(source);
+        let normalized = normalize_kotlin_for_parse(source, Default::default()).unwrap();
         let tree = parse(&normalized);
 
         assert_eq!(normalized.bytes.len(), source.len());
@@ -2036,7 +2149,7 @@ val character = '@'
             "class Controller {\n    fun <T> suspend(value: T): T = value\n}\n",
             "class Scope\nclass Controller {\n    fun Scope.suspend() = Unit\n}\n",
         ] {
-            let normalized = normalize_kotlin_for_parse(source);
+            let normalized = normalize_kotlin_for_parse(source, Default::default()).unwrap();
             let tree = parse(&normalized);
 
             assert_eq!(normalized.bytes.len(), source.len());
@@ -2069,7 +2182,7 @@ val character = '@'
             "}\n",
         );
 
-        let normalized = normalize_kotlin_for_parse(source);
+        let normalized = normalize_kotlin_for_parse(source, Default::default()).unwrap();
         let tree = parse(&normalized);
 
         assert_eq!(normalized.bytes.len(), source.len());
@@ -2104,7 +2217,7 @@ val character = '@'
             "}\n",
         );
 
-        let normalized = normalize_kotlin_for_parse(source);
+        let normalized = normalize_kotlin_for_parse(source, Default::default()).unwrap();
         let tree = parse(&normalized);
 
         assert!(
@@ -2125,7 +2238,7 @@ val character = '@'
             "fun host(λfun: Scope) = λfun.suspend()\n",
             "fun host(funλ: Scope) = funλ.suspend()\n",
         ] {
-            let normalized = normalize_kotlin_for_parse(source);
+            let normalized = normalize_kotlin_for_parse(source, Default::default()).unwrap();
 
             assert!(
                 normalized
@@ -2197,12 +2310,14 @@ val character = '@'
             ));
         }
 
-        let normalized = normalize_kotlin_for_parse(&source);
+        let normalized = normalize_kotlin_for_parse(&source, Default::default()).unwrap();
         let mut parser = new_parser().expect("parser");
         let primary = parser
             .parse(normalized.bytes.as_slice(), None)
             .expect("primary tree");
-        let recovery = recover_parse_passes(&mut parser, &normalized.bytes, &primary);
+        let recovery =
+            recover_parse_passes(&mut parser, &normalized.bytes, &primary, Default::default())
+                .unwrap();
 
         let mut prior_clean_start = 0usize;
         for pass in &recovery.recovered {
@@ -2224,7 +2339,9 @@ val character = '@'
             recovery.recovered.len()
         );
         assert!(
-            safe_recovery_boundaries(b"fun Broken() {").is_empty(),
+            safe_recovery_boundaries(b"fun Broken() {", Default::default())
+                .unwrap()
+                .is_empty(),
             "unbalanced delimiters must not emit recovery boundaries"
         );
     }

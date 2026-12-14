@@ -3,13 +3,14 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use wax_contract::{Diagnostic, DiagnosticSeverity};
+use wax_contract::{Diagnostic, DiagnosticSeverity, SourceLocation};
 use wax_lang_api::DiscoveredRegistrySymbol;
+use wax_lang_api::discover::DISCOVERY_FILE_TIMEOUT;
 
 use crate::kotlin_ast::{
     ParseKotlinFileError, collect_kotlin_files, function_name_from_decl, has_composable_annotation,
     has_preview_annotation, is_non_ui_scaffolding_composable_symbol, new_parser,
-    node_has_error_ancestor_within, package_name_from_source, parse_kotlin_file_permissive,
+    node_has_error_ancestor_within, package_name_from_source, parse_kotlin_file_for_discovery,
     partial_tree_parse_diagnostic, unparseable_file_diagnostic,
 };
 
@@ -90,7 +91,7 @@ pub(crate) struct ParsedKotlinSourceFile {
 
 /// Discovers likely public top-level Compose component symbols from Kotlin source roots.
 ///
-/// Files that tree-sitter cannot parse at all are skipped and reported as diagnostics.
+/// Unparseable files and files that exceed their parse budget are skipped and reported.
 /// Recoverable syntax errors still allow symbol extraction from the partial tree.
 ///
 /// # Errors
@@ -130,7 +131,7 @@ pub fn discover_registry_symbols(
 
 /// Collects Kotlin sources under `roots`, parses them permissively, and records damaged paths.
 ///
-/// Completely unparseable files contribute to `damaged_paths` and diagnostics. Partial trees are
+/// Unparseable and timed-out files contribute to `damaged_paths` and diagnostics. Partial trees are
 /// retained so clean ranges can still yield symbols and enrichment facts.
 pub(crate) fn collect_and_parse_kotlin_sources(
     parse_root: &Path,
@@ -158,7 +159,7 @@ pub(crate) fn collect_and_parse_kotlin_sources(
     let mut damaged_paths = Vec::new();
     for file_path in kotlin_files {
         let relative_path = repo_relative_path(parse_root, &file_path);
-        match parse_kotlin_file_permissive(&mut parser, &file_path) {
+        match parse_kotlin_file_for_discovery(&mut parser, &file_path) {
             Ok(parsed) => {
                 let package = package_name_from_source(
                     parsed.primary_tree().root_node(),
@@ -184,6 +185,20 @@ pub(crate) fn collect_and_parse_kotlin_sources(
             Err(ParseKotlinFileError::ParseFailed(_)) => {
                 damaged_paths.push(relative_path.clone());
                 diagnostics.push(unparseable_file_diagnostic(&relative_path));
+            }
+            Err(ParseKotlinFileError::TimedOut(_)) => {
+                damaged_paths.push(relative_path.clone());
+                diagnostics.push(Diagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    code: DISCOVERY_FILE_TIMEOUT.to_owned(),
+                    message: format!("Kotlin discovery timed out for {relative_path}"),
+                    location: Some(SourceLocation {
+                        file: relative_path,
+                        line: 1,
+                        column: None,
+                        root_group: None,
+                    }),
+                });
             }
             Err(ParseKotlinFileError::Io { context, source }) => {
                 return Err(ComposeDiscoverError::Io { context, source });

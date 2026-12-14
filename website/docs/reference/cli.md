@@ -61,6 +61,10 @@ wax registry discover --language ID [--root PATH]... [--dry-run] [--force]
 `--dry-run` prints merged registry JSON without writing. `--force` is retained
 to replace the discovered component set; symbols no longer returned are pruned while matched authored fields are preserved.
 
+Compose discovery reports the path of each file that exceeds its two-second
+parsing budget and continues with the remaining files. If either discovery
+pass reports a file timeout, `--force` fails before writing repository files.
+
 ### `wax registry add`
 
 ```text

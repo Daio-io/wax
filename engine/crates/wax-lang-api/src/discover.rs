@@ -2,6 +2,11 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Diagnostic code for a file skipped after its registry discovery budget expired.
+///
+/// Packs should include the repository-relative path in the diagnostic location.
+pub const DISCOVERY_FILE_TIMEOUT: &str = "discovery_file_timeout";
+
 /// One design-system component symbol discovered from source, with optional package identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

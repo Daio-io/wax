@@ -338,6 +338,13 @@ Registry discovery reuses the v1 stdio transport (one JSON line in, one JSON lin
 - **`components`** — preferred payload with optional `package` per symbol when the pack can infer design-system package identity.
 - Packs may omit `components` and send `symbols` only; the engine treats those entries as name-only registry components.
 
+Compose applies a two-second cooperative parsing and recovery budget per file after
+reading it. When a file exceeds the budget, the pack skips its observations,
+includes a `discovery_file_timeout` diagnostic with its repo-relative path in
+`location.file`, and continues with other files. This applies to symbol and
+rich registry discovery. The engine aborts forced replacement if either pass
+reports this diagnostic.
+
 The engine builds flat schema v1 registry JSON (`schema_version`, `components[]`) and writes each component's optional `package` field to the resolved per-language output path.
 
 Example written registry:

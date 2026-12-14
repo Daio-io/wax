@@ -1,8 +1,13 @@
 //! Shared Kotlin tree-sitter helpers for Compose extraction.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const DISCOVERY_FILE_BUDGET: Duration = Duration::from_secs(2);
+const BUDGET_CLOCK_INTERVAL: u32 = 1024;
 
 use wax_contract::{Diagnostic, DiagnosticSeverity, SourceLocation};
 
@@ -57,12 +62,14 @@ pub(crate) enum ParseKotlinFileError {
         source: std::io::Error,
     },
     ParseFailed(PathBuf),
+    TimedOut(PathBuf),
 }
 
 impl std::fmt::Display for ParseKotlinFileError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io { context, source } => write!(f, "{context}: {source}"),
+            Self::TimedOut(path) => write!(f, "Kotlin discovery timed out for {}", path.display()),
             Self::ParseFailed(path) => {
                 write!(f, "failed to parse Kotlin source {}", path.display())
             }
@@ -74,7 +81,7 @@ impl std::error::Error for ParseKotlinFileError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
-            Self::ParseFailed(_) => None,
+            Self::ParseFailed(_) | Self::TimedOut(_) => None,
         }
     }
 }
@@ -144,33 +151,140 @@ pub(crate) fn collect_kotlin_files(dir: &Path, files: &mut Vec<PathBuf>) -> std:
     Ok(())
 }
 
+/// A cooperative check shared by normalization, parsing, and recovery.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ParseBudget<'a>(Option<&'a dyn Fn(bool) -> bool>);
+
+#[derive(Debug)]
+pub(crate) struct ParseTimedOut;
+
+impl<'a> ParseBudget<'a> {
+    pub(crate) fn check(self) -> Result<(), ParseTimedOut> {
+        if self.expired() {
+            return Err(ParseTimedOut);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn expired(self) -> bool {
+        self.0.is_some_and(|expired| expired(false))
+    }
+
+    pub(crate) fn periodic(self) -> BudgetPoll<'a> {
+        BudgetPoll {
+            budget: self,
+            checks: Cell::new(0),
+        }
+    }
+
+    pub(crate) fn parse(
+        self,
+        parser: &mut tree_sitter::Parser,
+        bytes: &[u8],
+    ) -> Result<Option<tree_sitter::Tree>, ParseTimedOut> {
+        let Some(expired) = self.0 else {
+            return Ok(parser.parse(bytes, None));
+        };
+
+        self.check()?;
+        let mut progress = |_: &tree_sitter::ParseState| expired(true);
+        let options = tree_sitter::ParseOptions::new().progress_callback(&mut progress);
+        let tree = parser.parse_with_options(
+            &mut |offset, _| bytes.get(offset..).unwrap_or_default(),
+            None,
+            Some(options),
+        );
+        self.check()?;
+        Ok(tree)
+    }
+}
+
+pub(crate) struct BudgetPoll<'a> {
+    budget: ParseBudget<'a>,
+    checks: Cell<u32>,
+}
+
+impl BudgetPoll<'_> {
+    pub(crate) fn expired(&self) -> bool {
+        let checks = self.checks.get().wrapping_add(1);
+        self.checks.set(checks);
+        (checks.is_multiple_of(BUDGET_CLOCK_INTERVAL) || checks == 1) && self.budget.expired()
+    }
+}
+
 pub(crate) fn parse_kotlin_file_permissive(
     parser: &mut tree_sitter::Parser,
     path: &Path,
 ) -> Result<ParsedKotlinFile, ParseKotlinFileError> {
-    let source = fs::read_to_string(path).map_err(|source| ParseKotlinFileError::Io {
+    let source = read_kotlin_source(path)?;
+    parse_kotlin_source_permissive(parser, path, source, ParseBudget::default())
+}
+
+pub(crate) fn parse_kotlin_file_for_discovery(
+    parser: &mut tree_sitter::Parser,
+    path: &Path,
+) -> Result<ParsedKotlinFile, ParseKotlinFileError> {
+    let source = read_kotlin_source(path)?;
+    let deadline = Instant::now() + DISCOVERY_FILE_BUDGET;
+    let cancelled = Cell::new(false);
+    // Preprocessing searches can stop early and rely on the enclosing pass
+    // to propagate the timeout. Keep expiry latched for that final check.
+    let deadline_expired = |_| {
+        if cancelled.get() {
+            return true;
+        }
+        let expired = Instant::now() >= deadline;
+        if expired {
+            cancelled.set(true);
+        }
+        expired
+    };
+    let result =
+        parse_kotlin_source_permissive(parser, path, source, ParseBudget(Some(&deadline_expired)));
+    if matches!(result, Err(ParseKotlinFileError::TimedOut(_))) {
+        // Tree-sitter otherwise resumes a cancelled parse on its next call.
+        parser.reset();
+    }
+    result
+}
+
+fn read_kotlin_source(path: &Path) -> Result<String, ParseKotlinFileError> {
+    fs::read_to_string(path).map_err(|source| ParseKotlinFileError::Io {
         context: format!("read Kotlin source {}", path.display()),
         source,
-    })?;
-    let normalized = normalize_kotlin_for_parse(&source);
-    parse_kotlin_source_permissive(parser, path, source, normalized)
+    })
 }
 
 fn parse_kotlin_source_permissive(
     parser: &mut tree_sitter::Parser,
     path: &Path,
     source: String,
-    normalized: NormalizedKotlinSource,
+    budget: ParseBudget<'_>,
 ) -> Result<ParsedKotlinFile, ParseKotlinFileError> {
+    let timed_out = |_| ParseKotlinFileError::TimedOut(path.to_path_buf());
+    let normalized = normalize_kotlin_for_parse(&source, budget).map_err(timed_out)?;
+    parse_normalized_kotlin(parser, path, source, normalized, budget)
+}
+
+fn parse_normalized_kotlin(
+    parser: &mut tree_sitter::Parser,
+    path: &Path,
+    source: String,
+    normalized: NormalizedKotlinSource,
+    budget: ParseBudget<'_>,
+) -> Result<ParsedKotlinFile, ParseKotlinFileError> {
+    let timed_out = |_| ParseKotlinFileError::TimedOut(path.to_path_buf());
     let original_bytes = source.as_bytes();
-    let normalized_tree = parser.parse(normalized.bytes.as_slice(), None);
+    let normalized_tree = budget.parse(parser, &normalized.bytes).map_err(timed_out)?;
     let should_validate_original = normalized.bytes.as_slice() != original_bytes
         && normalized_tree
             .as_ref()
             .is_none_or(|tree| tree.root_node().has_error());
-    let original_tree = should_validate_original
-        .then(|| parser.parse(original_bytes, None))
-        .flatten();
+    let original_tree = if should_validate_original {
+        budget.parse(parser, original_bytes).map_err(timed_out)?
+    } else {
+        None
+    };
 
     let (tree, primary_source) = select_primary_parse(normalized_tree, original_tree)
         .ok_or_else(|| ParseKotlinFileError::ParseFailed(path.to_path_buf()))?;
@@ -180,7 +294,7 @@ fn parse_kotlin_source_permissive(
         PrimaryParseSource::Original => (original_bytes, Vec::new()),
         PrimaryParseSource::Normalized => (normalized.bytes.as_slice(), normalized.regions),
     };
-    let recovery = recover_parse_passes(parser, primary_bytes, &tree);
+    let recovery = recover_parse_passes(parser, primary_bytes, &tree, budget).map_err(timed_out)?;
 
     Ok(ParsedKotlinFile {
         unresolved_problems: recovery.unresolved_problems,
@@ -282,8 +396,11 @@ fn syntax_family_name(family: SyntaxFamily) -> &'static str {
     }
 }
 
-pub(crate) fn syntax_problems_from_tree(root: tree_sitter::Node<'_>) -> Vec<SyntaxProblem> {
-    collect_syntax_problem_nodes(root)
+pub(crate) fn syntax_problems_from_tree(
+    root: tree_sitter::Node<'_>,
+    budget: ParseBudget<'_>,
+) -> Result<Vec<SyntaxProblem>, ParseTimedOut> {
+    Ok(collect_syntax_problem_nodes(root, budget)?
         .into_iter()
         .map(|node| {
             let start = node.start_position();
@@ -295,16 +412,20 @@ pub(crate) fn syntax_problems_from_tree(root: tree_sitter::Node<'_>) -> Vec<Synt
                 recovered_later_source: false,
             }
         })
-        .collect()
+        .collect())
 }
 
-fn collect_syntax_problem_nodes(root: tree_sitter::Node<'_>) -> Vec<tree_sitter::Node<'_>> {
-    let mut candidates = collect_leaf_problem_candidates(root);
+fn collect_syntax_problem_nodes<'tree>(
+    root: tree_sitter::Node<'tree>,
+    budget: ParseBudget<'_>,
+) -> Result<Vec<tree_sitter::Node<'tree>>, ParseTimedOut> {
+    let mut candidates = collect_leaf_problem_candidates(root, budget)?;
     candidates.sort_by_key(|node| (node.start_byte(), node.end_byte()));
 
     let mut selected = Vec::with_capacity(candidates.len());
     let mut current_group = None;
     for candidate in candidates {
+        budget.check()?;
         let candidate_range = node_byte_range(candidate);
         let candidate_is_point = candidate_range.start == candidate_range.end;
         match current_group.take() {
@@ -343,15 +464,19 @@ fn collect_syntax_problem_nodes(root: tree_sitter::Node<'_>) -> Vec<tree_sitter:
     if let Some((_, _, best)) = current_group {
         selected.push(best);
     }
-    selected
+    Ok(selected)
 }
 
-fn collect_leaf_problem_candidates(root: tree_sitter::Node<'_>) -> Vec<tree_sitter::Node<'_>> {
+fn collect_leaf_problem_candidates<'tree>(
+    root: tree_sitter::Node<'tree>,
+    budget: ParseBudget<'_>,
+) -> Result<Vec<tree_sitter::Node<'tree>>, ParseTimedOut> {
     let mut candidates = Vec::new();
     let mut has_problem_descendant = Vec::new();
     let mut stack = vec![(root, None)];
 
     while let Some((node, nearest_problem)) = stack.pop() {
+        budget.check()?;
         let nearest_problem = if node.is_error() || node.is_missing() {
             if let Some(index) = nearest_problem {
                 has_problem_descendant[index] = true;
@@ -365,17 +490,18 @@ fn collect_leaf_problem_candidates(root: tree_sitter::Node<'_>) -> Vec<tree_sitt
         };
 
         for index in (0..node.child_count()).rev() {
+            budget.check()?;
             if let Some(child) = node.child(index) {
                 stack.push((child, nearest_problem));
             }
         }
     }
 
-    candidates
+    Ok(candidates
         .into_iter()
         .zip(has_problem_descendant)
         .filter_map(|(candidate, has_descendant)| (!has_descendant).then_some(candidate))
-        .collect()
+        .collect())
 }
 
 fn syntax_problem_sort_key(node: tree_sitter::Node<'_>) -> (usize, bool, usize) {
@@ -802,6 +928,19 @@ fn simple_identifier_from_expression(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fake_deadline_expires_file_without_waiting() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("Slow.kt");
+        fs::write(&path, "@Composable fun Slow() {}\n").expect("write source");
+        let mut parser = new_parser().expect("Kotlin parser");
+        let expired = |_| true;
+        let source = read_kotlin_source(&path).expect("read source");
+        let timed_out =
+            parse_kotlin_source_permissive(&mut parser, &path, source, ParseBudget(Some(&expired)));
+        assert!(matches!(timed_out, Err(ParseKotlinFileError::TimedOut(_))));
+    }
     use crate::kotlin_recovery::ComponentScopePolicy;
 
     fn parse_tree(source: &str) -> tree_sitter::Tree {
@@ -872,11 +1011,12 @@ mod tests {
         assert_eq!(source.len(), normalized.bytes.len());
 
         let mut parser = new_parser().expect("parser");
-        let parsed = parse_kotlin_source_permissive(
+        let parsed = parse_normalized_kotlin(
             &mut parser,
             Path::new("Host.kt"),
             source.clone(),
             normalized,
+            ParseBudget::default(),
         )
         .expect("fallback parse");
 
@@ -1014,7 +1154,7 @@ fun Broken() {
         let root = tree.root_node();
         let function = first_node_of_kind(root, "function_declaration")
             .unwrap_or_else(|| panic!("{}", root.to_sexp()));
-        let problems = collect_syntax_problem_nodes(root);
+        let problems = collect_syntax_problem_nodes(root, ParseBudget::default()).unwrap();
 
         assert_eq!(problems.len(), 1, "expected one grouped syntax problem");
         let problem = problems[0];
@@ -1030,7 +1170,8 @@ fun Broken() {
         let mut parser = new_parser().expect("parser");
         let source = "fun First() { val one = }\nfun Second() { val two = }\n";
         let tree = parser.parse(source.as_bytes(), None).expect("tree");
-        let problems = collect_syntax_problem_nodes(tree.root_node());
+        let problems =
+            collect_syntax_problem_nodes(tree.root_node(), ParseBudget::default()).unwrap();
 
         assert_eq!(problems.len(), 2);
         assert!(
@@ -1057,7 +1198,9 @@ fun Broken() {
 
         assert!(root.has_error(), "test input should remain malformed");
         assert!(
-            !collect_syntax_problem_nodes(root).is_empty(),
+            !collect_syntax_problem_nodes(root, ParseBudget::default())
+                .unwrap()
+                .is_empty(),
             "deep malformed input should produce a syntax problem"
         );
     }
@@ -1071,7 +1214,8 @@ fun Broken() {
         let tree = parser.parse(source.as_bytes(), None).expect("tree");
 
         let started = std::time::Instant::now();
-        let problems = collect_syntax_problem_nodes(tree.root_node());
+        let problems =
+            collect_syntax_problem_nodes(tree.root_node(), ParseBudget::default()).unwrap();
         let elapsed = started.elapsed();
 
         assert!(
@@ -1195,7 +1339,7 @@ fun Screen(
 ) {}
 "#;
 
-        let normalized = normalize_kotlin_for_parse(source);
+        let normalized = normalize_kotlin_for_parse(source, ParseBudget::default()).unwrap();
 
         assert_eq!(
             normalized.bytes,
@@ -1219,7 +1363,7 @@ fun Screen(
 ) {}
 "#;
 
-        let normalized = normalize_kotlin_for_parse(source);
+        let normalized = normalize_kotlin_for_parse(source, ParseBudget::default()).unwrap();
 
         assert_eq!(
             normalized.bytes,
