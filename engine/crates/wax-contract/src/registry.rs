@@ -199,7 +199,8 @@ pub fn react_default_import_owners(
     Ok(owners)
 }
 
-fn react_default_import_package(specifier: &str) -> Option<&str> {
+/// Returns the owning npm package of a valid exact React default import subpath.
+pub fn react_default_import_package(specifier: &str) -> Option<&str> {
     let (first, remainder) = specifier.split_once('/')?;
     let (package, name, subpath) = if let Some(scope) = first.strip_prefix('@') {
         if !is_npm_package_segment(scope) {

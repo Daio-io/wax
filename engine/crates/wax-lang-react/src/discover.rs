@@ -13,7 +13,7 @@ use swc_ecma_ast::{
 };
 use swc_ecma_transforms_base::resolver;
 use swc_ecma_visit::VisitMutWith;
-use wax_contract::{Diagnostic, DiagnosticSeverity};
+use wax_contract::{Diagnostic, DiagnosticSeverity, SourceLocation};
 use wax_lang_api::{DiscoveredRegistrySymbol, npm_import_package_root};
 
 use crate::component_detect::{
@@ -25,6 +25,8 @@ use crate::extract::is_path_like_import;
 use crate::files::is_declaration_file;
 use crate::public_exports::{PackageManifest, package_for_file, public_bindings};
 use crate::swc_parse::{ParsedReactModule, ReactParseOutcome, parse_react_source_file};
+
+pub(crate) const DAMAGED_PACKAGE_MANIFEST: &str = "discover_package_manifest_damaged";
 
 /// Result of discovering React registry symbols from source roots.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +89,9 @@ impl std::error::Error for ReactDiscoverError {
 
 pub(crate) type DamagedReactSources = BTreeMap<String, Option<Rc<PackageManifest>>>;
 
+#[derive(Debug, Default)]
+pub(crate) struct DamagedReactManifests(pub BTreeSet<PathBuf>);
+
 /// Successfully parsed React source file with package metadata.
 #[derive(Debug)]
 pub(crate) struct ParsedReactSourceFile {
@@ -110,7 +115,7 @@ pub fn discover_registry_symbols(
     roots: &[PathBuf],
 ) -> Result<DiscoverSymbolsResult, ReactDiscoverError> {
     let mut diagnostics = Vec::new();
-    let (parsed_files, damaged_paths) =
+    let (parsed_files, damaged_paths, _) =
         collect_and_parse_react_sources(parse_root, roots, true, &mut diagnostics)?;
 
     let mut components = BTreeMap::<String, Option<String>>::new();
@@ -154,7 +159,14 @@ pub(crate) fn collect_and_parse_react_sources(
     roots: &[PathBuf],
     include_declarations: bool,
     diagnostics: &mut Vec<Diagnostic>,
-) -> Result<(Vec<ParsedReactSourceFile>, DamagedReactSources), ReactDiscoverError> {
+) -> Result<
+    (
+        Vec<ParsedReactSourceFile>,
+        DamagedReactSources,
+        DamagedReactManifests,
+    ),
+    ReactDiscoverError,
+> {
     let mut source_files = Vec::new();
     for root in roots {
         if !root.exists() {
@@ -173,9 +185,17 @@ pub(crate) fn collect_and_parse_react_sources(
     let mut parsed_files = Vec::new();
     let mut damaged_paths = BTreeMap::new();
     let mut manifests = BTreeMap::new();
+    let mut damaged_manifests = BTreeSet::new();
     for file_path in source_files {
         let relative_path = repo_relative_path(parse_root, &file_path);
-        let package = package_for_file(parse_root, Path::new(&relative_path), &mut manifests);
+        let package = match package_for_file(parse_root, Path::new(&relative_path), &mut manifests)
+        {
+            Ok(package) => package,
+            Err(directory) => {
+                damaged_manifests.insert(directory.join("package.json"));
+                None
+            }
+        };
         match parse_react_source_file(parse_root, Path::new(&relative_path)).map_err(|err| {
             let source = match err {
                 crate::ReactParseError::Io { source, .. } => source,
@@ -197,7 +217,22 @@ pub(crate) fn collect_and_parse_react_sources(
         }
     }
 
-    Ok((parsed_files, damaged_paths))
+    diagnostics.extend(damaged_manifests.iter().map(|path| Diagnostic {
+        severity: DiagnosticSeverity::Warning,
+        code: DAMAGED_PACKAGE_MANIFEST.to_owned(),
+        message: "could not read a valid package manifest".to_owned(),
+        location: Some(SourceLocation {
+            file: path.to_string_lossy().into_owned(),
+            line: 1,
+            column: None,
+            root_group: None,
+        }),
+    }));
+    Ok((
+        parsed_files,
+        damaged_paths,
+        DamagedReactManifests(damaged_manifests),
+    ))
 }
 
 pub(crate) fn resolve_react_bindings(module: &mut Module) {
@@ -1080,7 +1115,7 @@ mod tests {
         )?;
 
         let mut diagnostics = Vec::new();
-        let (parsed, damaged) = collect_and_parse_react_sources(
+        let (parsed, damaged, _) = collect_and_parse_react_sources(
             Path::new("."),
             &[fs::canonicalize(&source_root)?],
             false,

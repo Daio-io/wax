@@ -63,6 +63,21 @@ Both `import SaveButton from '@mui/material/Button'` and
 Each subpath must be a literal specifier under the component's `package` and
 may appear only once per registry. Local module resolution takes precedence.
 
+`wax registry discover` records default subpaths from `package.json` exports
+when the collected source proves they reach the same declaration as a public
+root component. Rediscovery refreshes these generated bindings and preserves
+any subpaths you added to the registry yourself.
+
+Discovery records the generated specifiers in
+`components[].details.discovered_react_default_imports`. This extension field
+tracks which entries discovery owns: retain it when saving discovered output
+so a later clean rediscovery can refresh or remove those generated imports
+without removing creator supplied entries. An empty array means discovery
+previously generated bindings and has since cleared them. Discovery emits the
+`discover_package_manifest_damaged` warning when a package manifest cannot be
+read as a valid JSON object; bindings depending on damaged package evidence
+are retained until a clean rediscovery.
+
 ### Swift module exports
 
 A publisher can add the optional root field `swift_module_exports` to a Swift

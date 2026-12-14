@@ -7,6 +7,11 @@ use serde::{Deserialize, Serialize};
 /// Packs should include the repository-relative path in the diagnostic location.
 pub const DISCOVERY_FILE_TIMEOUT: &str = "discovery_file_timeout";
 
+/// Registry details extension listing the React default imports owned by source discovery.
+///
+/// An empty array records that prior generated imports were cleared.
+pub const DISCOVERED_REACT_DEFAULT_IMPORTS: &str = "discovered_react_default_imports";
+
 /// One design-system component symbol discovered from source, with optional package identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

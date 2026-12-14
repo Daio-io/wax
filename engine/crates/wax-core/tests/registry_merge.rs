@@ -1117,3 +1117,33 @@ fn complete_palette_observations_refresh_only_discovery_owned_values() {
     assert!(rerun.changes.is_empty());
     assert_eq!(rerun.document, merged.document);
 }
+
+#[test]
+fn react_discovery_write_modes_refresh_default_imports_without_losing_manual_routes() {
+    let existing = registry(
+        r#"{"schema_version":1,"components":[{
+            "id":"button","symbol":"Button","package":"ui",
+            "react_default_imports":["ui/Manual","ui/Old"],
+            "details":{"status":"partial","discovered_react_default_imports":["ui/Old"]}
+        }]}"#,
+    );
+    let observed = registry(
+        r#"{"schema_version":1,"components":[{
+            "id":"button","symbol":"Button","package":"ui",
+            "react_default_imports":["ui/Manual","ui/New"],
+            "details":{"status":"partial","discovered_react_default_imports":["ui/New"]}
+        }]}"#,
+    );
+
+    for result in [
+        merge_registry(Some(&existing), &observed, true),
+        replace_registry(Some(&existing), &observed),
+    ] {
+        let written = wax_contract::registry_to_json(&result.unwrap().document).unwrap();
+        let saved = registry(&written);
+        assert_eq!(
+            saved.components[0].react_default_imports,
+            ["ui/Manual", "ui/New"]
+        );
+    }
+}

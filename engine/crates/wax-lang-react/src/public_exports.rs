@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -10,7 +11,7 @@ use swc_common::{Span, Spanned};
 use swc_ecma_ast::{
     Decl, DefaultDecl, ExportSpecifier, Expr, ImportSpecifier, ModuleDecl, ModuleItem, Stmt,
 };
-use wax_contract::{Diagnostic, DiagnosticSeverity};
+use wax_contract::{Diagnostic, DiagnosticSeverity, react_default_import_package};
 
 use crate::component_detect::{class_returns_jsx, is_pascal_case, module_export_name};
 
@@ -20,8 +21,8 @@ use crate::discover::{
 };
 use crate::files::is_declaration_file;
 use crate::module_graph::{
-    declared_names, normalize_relative_path, resolve_path_candidates,
-    resolve_path_with_extensions_and_index,
+    SOURCE_EXTENSIONS, declared_names, match_wildcard_pattern, normalize_relative_path,
+    resolve_path_candidates, resolve_path_with_extensions_and_index,
 };
 use crate::swc_parse::ParsedReactModule;
 
@@ -32,29 +33,53 @@ pub(crate) struct PackageManifest {
     json: Value,
 }
 
-pub(crate) fn package_for_file(
+pub(crate) enum ManifestLookup {
+    Missing,
+    Boundary(Option<Rc<PackageManifest>>),
+    Damaged,
+}
+
+pub(crate) fn package_for_file<'a>(
     repo_root: &Path,
-    file: &Path,
-    manifests: &mut BTreeMap<PathBuf, Option<Rc<PackageManifest>>>,
-) -> Option<Rc<PackageManifest>> {
-    file.parent()?.ancestors().find_map(|directory| {
-        manifests
-            .entry(directory.to_path_buf())
-            .or_insert_with(|| {
-                let contents =
-                    fs::read_to_string(repo_root.join(directory).join("package.json")).ok()?;
-                let json: Value = serde_json::from_str(&contents).ok()?;
-                let name = json.get("name")?.as_str()?.to_owned();
-                (!name.is_empty()).then(|| {
-                    Rc::new(PackageManifest {
-                        name,
-                        directory: directory.to_path_buf(),
-                        json,
-                    })
-                })
-            })
-            .clone()
-    })
+    file: &'a Path,
+    manifests: &mut BTreeMap<PathBuf, ManifestLookup>,
+) -> Result<Option<Rc<PackageManifest>>, &'a Path> {
+    for directory in file.parent().into_iter().flat_map(Path::ancestors) {
+        let manifest = manifests.entry(directory.to_path_buf()).or_insert_with(|| {
+            let contents = match fs::read_to_string(repo_root.join(directory).join("package.json"))
+            {
+                Ok(contents) => contents,
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    return ManifestLookup::Missing;
+                }
+                Err(_) => return ManifestLookup::Damaged,
+            };
+            let Ok(json) = serde_json::from_str::<Value>(&contents) else {
+                return ManifestLookup::Damaged;
+            };
+            if !json.is_object() {
+                return ManifestLookup::Damaged;
+            }
+            let name = json
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty());
+            match name {
+                Some(name) => ManifestLookup::Boundary(Some(Rc::new(PackageManifest {
+                    name: name.to_owned(),
+                    directory: directory.to_path_buf(),
+                    json,
+                }))),
+                None => ManifestLookup::Missing,
+            }
+        });
+        match manifest {
+            ManifestLookup::Missing => {}
+            ManifestLookup::Boundary(package) => return Ok(package.clone()),
+            ManifestLookup::Damaged => return Err(directory),
+        }
+    }
+    Ok(None)
 }
 
 fn entry_modules<'a>(
@@ -440,7 +465,13 @@ impl<'a> ModuleExports<'a> {
 
 pub(crate) struct PublicExports<'a> {
     pub bindings: Vec<PublicBinding<'a>>,
+    pub default_subpaths: BTreeMap<String, DefaultSubpathOwner<'a>>,
     damaged_prefixes: BTreeSet<(Option<&'a str>, String)>,
+}
+
+pub(crate) struct DefaultSubpathOwner<'a> {
+    pub package: &'a str,
+    pub symbol: String,
 }
 
 impl PublicExports<'_> {
@@ -628,10 +659,225 @@ pub(crate) fn public_bindings<'a>(
             binding.component_symbol = None;
         }
     }
+    let default_subpaths = default_subpaths(
+        &entries,
+        &sources,
+        &runtime_files,
+        &modules,
+        &traversal.bindings,
+    );
     diagnostics.extend(traversal.diagnostics.into_values());
     PublicExports {
         bindings: traversal.bindings,
+        default_subpaths,
         damaged_prefixes: traversal.damaged_prefixes,
+    }
+}
+
+fn default_subpaths<'a>(
+    entries: &BTreeMap<&'a Path, (Option<&'a str>, bool)>,
+    sources: &DiscoverySources<'a>,
+    files: &BTreeSet<PathBuf>,
+    modules: &BTreeMap<&'a Path, ModuleExports<'a>>,
+    bindings: &[PublicBinding<'a>],
+) -> BTreeMap<String, DefaultSubpathOwner<'a>> {
+    let mut routes = BTreeMap::new();
+    let mut publishers = BTreeMap::new();
+    for package in sources
+        .by_path
+        .values()
+        .filter_map(|file| file.package.as_deref())
+    {
+        let owner = publishers
+            .entry(package.name.as_str())
+            .or_insert(Some(&package.directory));
+        if *owner != Some(&package.directory) {
+            *owner = None;
+        }
+    }
+    let mut traversal = ExportTraversal::new(modules);
+    traversal.same_package_only = true;
+    for (&entry, &(_, authoritative)) in entries {
+        let Some(package) = sources
+            .by_path
+            .get(entry)
+            .and_then(|file| file.package.as_deref())
+        else {
+            continue;
+        };
+        let Some(exports) = package.json.get("exports").and_then(Value::as_object) else {
+            continue;
+        };
+        if !authoritative
+            || publishers.get(package.name.as_str()) != Some(&Some(&package.directory))
+            || root_export(package)
+                .and_then(|target| entry_target(target, &package.directory, files))
+                .as_deref()
+                != Some(entry)
+        {
+            continue;
+        }
+        traversal.expand_namespace(entry, "", Some(&package.name));
+        let root_bindings = std::mem::take(&mut traversal.bindings);
+        let mut keys = BTreeSet::new();
+        let mut patterns = Vec::new();
+        for (key, target) in exports.iter().filter(|(key, _)| key.starts_with("./")) {
+            match key.matches('*').count() {
+                0 => {
+                    keys.insert(key.clone());
+                }
+                1 => {
+                    patterns.push((key.as_str(), target));
+                    let Some(targets) = subpath_targets(target) else {
+                        continue;
+                    };
+                    for target in targets
+                        .into_iter()
+                        .filter(|target| target.matches('*').count() == 1)
+                    {
+                        let paths = files.iter().filter_map(|path| {
+                            path.strip_prefix(&package.directory).ok()?.to_str()
+                        });
+                        for path in paths {
+                            extend_wildcard_keys(&mut keys, key, target, path);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Node selects the pattern with the longest prefix, then the longest key.
+        patterns.sort_by_key(|(key, _)| std::cmp::Reverse((key.find('*'), key.len())));
+        for key in keys {
+            let Some(subpath) = key.strip_prefix("./") else {
+                continue;
+            };
+            let specifier = format!("{}/{subpath}", package.name);
+            if react_default_import_package(&specifier) != Some(&package.name) {
+                continue;
+            }
+            let selected = exports.get(&key).map(|target| (target, None)).or_else(|| {
+                patterns.iter().find_map(|(pattern, target)| {
+                    Some((*target, Some(match_wildcard_pattern(pattern, &key)?)))
+                })
+            });
+            let Some((target, capture)) = selected else {
+                continue;
+            };
+            let Some(targets) = subpath_targets(target) else {
+                continue;
+            };
+            if capture.is_some() && !targets.iter().any(|target| target.contains('*')) {
+                continue;
+            }
+            let mut origins = targets.into_iter().map(|target| {
+                let target = match capture {
+                    Some(capture) if target.matches('*').count() == 1 => {
+                        target.replace('*', capture)
+                    }
+                    _ if !target.contains('*') => target.to_owned(),
+                    _ => return None,
+                };
+                let path = resolve_discovery_path(&package.directory.join(target), files)?;
+                let (&path, record) = modules.get_key_value(path.as_path())?;
+                if record.package_directory != Some(&package.directory) {
+                    return None;
+                }
+                traversal.blocked = false;
+                let origin = traversal
+                    .resolve_export(path, "default", &mut BTreeSet::new())
+                    .ok()?;
+                (!traversal.blocked).then_some(origin).flatten()
+            });
+            let Some(Some(origin @ Origin::Declaration { module, name })) = origins.next() else {
+                continue;
+            };
+            if !origins.all(|other| other == Some(origin)) {
+                continue;
+            }
+            let mut canonical = root_bindings.iter().filter_map(|binding| {
+                (binding.declaration_path == module
+                    && binding.declaration_name == name
+                    && bindings.iter().any(|observed| {
+                        observed.component_symbol == binding.component_symbol
+                            && observed.symbol == binding.symbol
+                            && observed.package == binding.package
+                            && observed.declaration_path == module
+                            && observed.declaration_name == name
+                    }))
+                .then_some(binding.component_symbol.as_deref())
+                .flatten()
+            });
+            if let Some(symbol) = canonical.next()
+                && canonical.all(|other| other == symbol)
+            {
+                routes.insert(
+                    specifier,
+                    DefaultSubpathOwner {
+                        package: package.name.as_str(),
+                        symbol: symbol.to_owned(),
+                    },
+                );
+            }
+        }
+    }
+    routes
+}
+
+fn package_subpath(target: &str) -> Option<&str> {
+    let target = target.strip_prefix("./")?;
+    (!target.contains('\\')
+        && target
+            .split('/')
+            .all(|part| !matches!(part, "" | "." | ".." | "node_modules")))
+    .then_some(target)
+}
+
+// Require agreement across supported runtime branches. Types provide no runtime evidence.
+fn subpath_targets(target: &Value) -> Option<Vec<&str>> {
+    match target {
+        Value::String(target) => Some(vec![package_subpath(target)?]),
+        Value::Object(conditions)
+            if conditions
+                .keys()
+                .any(|key| matches!(key.as_str(), "source" | "import" | "default")) =>
+        {
+            let mut targets = Vec::new();
+            for (condition, value) in conditions {
+                match condition.as_str() {
+                    "types" => {}
+                    "source" | "import" | "default" | "require" => {
+                        targets.extend(subpath_targets(value)?)
+                    }
+                    _ => return None,
+                }
+            }
+            Some(targets)
+        }
+        _ => None,
+    }
+}
+
+// Invert the same extension and index candidates used by forward resolution.
+fn extend_wildcard_keys(keys: &mut BTreeSet<String>, key: &str, target: &str, path: &str) {
+    let mut add = |path: &str| {
+        if let Some(capture) = match_wildcard_pattern(target, path) {
+            keys.insert(key.replace('*', capture));
+        }
+    };
+    add(path);
+    if let Some(stem) = SOURCE_EXTENSIONS
+        .iter()
+        .find_map(|ext| path.strip_suffix(ext))
+    {
+        add(stem);
+        if let Some(directory) = stem.strip_suffix("/index") {
+            add(directory);
+        }
+        if path.ends_with(".ts") || path.ends_with(".tsx") {
+            add(&format!("{stem}.js"));
+            add(&format!("{stem}.jsx"));
+        }
     }
 }
 
@@ -642,6 +888,7 @@ struct ExportTraversal<'graph, 'files> {
     active_namespaces: BTreeSet<&'files Path>,
     resolved: BTreeMap<(&'files Path, &'graph str), Origin<'files, 'graph>>,
     blocked: bool,
+    same_package_only: bool,
     damaged_prefixes: BTreeSet<(Option<&'files str>, String)>,
 }
 
@@ -660,6 +907,7 @@ impl<'graph, 'files> ExportTraversal<'graph, 'files> {
             active_namespaces: BTreeSet::new(),
             resolved: BTreeMap::new(),
             blocked: false,
+            same_package_only: false,
             damaged_prefixes: BTreeSet::new(),
         }
     }
@@ -685,6 +933,9 @@ impl<'graph, 'files> ExportTraversal<'graph, 'files> {
             if self.blocked && !matches!(origin, Ok(Some(_))) {
                 self.damaged_prefixes
                     .insert((package, format!("{prefix}{name}.")));
+            }
+            if self.same_package_only && self.blocked {
+                continue;
             }
             match origin {
                 Ok(Some(Origin::Namespace(target))) => {
@@ -788,7 +1039,9 @@ impl<'graph, 'files> ExportTraversal<'graph, 'files> {
             Ok(None)
         };
         active.remove(&(module, name));
-        if let Ok(Some(origin)) = &result {
+        if let Ok(Some(origin)) = &result
+            && !(self.same_package_only && self.blocked)
+        {
             self.resolved.insert((module, name), *origin);
         }
         result
@@ -846,9 +1099,10 @@ impl<'graph, 'files> ExportTraversal<'graph, 'files> {
         let message = match &edge.path {
             Some(path) => {
                 if let Some((path, target)) = self.modules.get_key_value(path.as_path()) {
-                    if is_declaration_file(&record.parsed.file)
+                    if (self.same_package_only || is_declaration_file(&record.parsed.file))
                         && record.package_directory != target.package_directory
                     {
+                        self.blocked |= self.same_package_only;
                         return None;
                     }
                     return Some(path);
@@ -862,7 +1116,10 @@ impl<'graph, 'files> ExportTraversal<'graph, 'files> {
             None if is_relative_specifier(&edge.source) => {
                 format!("could not resolve local export source '{}'", edge.source)
             }
-            None => return None,
+            None => {
+                self.blocked |= self.same_package_only;
+                return None;
+            }
         };
         self.blocked = true;
         self.warn(
