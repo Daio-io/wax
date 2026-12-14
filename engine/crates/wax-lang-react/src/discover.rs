@@ -5,10 +5,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use swc_common::{GLOBALS, Globals, Mark};
+use swc_common::{GLOBALS, Globals, Mark, Span, Spanned};
 use swc_ecma_ast::{
     Callee, Decl, DefaultDecl, Expr, Function, Id, ImportSpecifier, MemberProp, Module, ModuleDecl,
-    ModuleItem, Pat, Stmt, TsEntityName, TsType, VarDeclKind, VarDeclarator,
+    ModuleItem, Pat, Stmt, TsEntityName, TsFnOrConstructorType, TsFnParam, TsKeywordTypeKind,
+    TsType, TsTypeElement, TsUnionOrIntersectionType, VarDeclKind, VarDeclarator,
 };
 use swc_ecma_transforms_base::resolver;
 use swc_ecma_visit::VisitMutWith;
@@ -110,7 +111,7 @@ pub fn discover_registry_symbols(
 ) -> Result<DiscoverSymbolsResult, ReactDiscoverError> {
     let mut diagnostics = Vec::new();
     let (parsed_files, damaged_paths) =
-        collect_and_parse_react_sources(parse_root, roots, false, &mut diagnostics)?;
+        collect_and_parse_react_sources(parse_root, roots, true, &mut diagnostics)?;
 
     let mut components = BTreeMap::<String, Option<String>>::new();
     for binding in public_bindings(
@@ -328,6 +329,14 @@ fn is_supported_react_source(path: &Path) -> bool {
 pub(crate) struct ReactWrapperCallees<'a> {
     locals: LocalValues<'a>,
     imports: HashMap<Id, ReactDiscoveryImport>,
+    types: HashMap<Id, &'a Decl>,
+    imported_components: BTreeSet<Id>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ComponentType<'a> {
+    pub(crate) span: Span,
+    pub(crate) props: Option<&'a TsType>,
 }
 
 #[derive(Debug)]
@@ -341,7 +350,9 @@ struct ReactDiscoveryImport {
 enum ImportPackage {
     React,
     ReactDom,
+    MuiTypes,
     BaseUi,
+    Relative,
     External,
 }
 
@@ -363,14 +374,32 @@ pub(crate) fn react_wrapper_callees(items: &[ModuleItem]) -> ReactWrapperCallees
     };
 
     for item in items {
-        let ModuleItem::ModuleDecl(ModuleDecl::Import(import)) = item else {
-            continue;
+        let import = match item {
+            ModuleItem::ModuleDecl(ModuleDecl::Import(import)) => import,
+            ModuleItem::Stmt(Stmt::Decl(decl))
+            | ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(swc_ecma_ast::ExportDecl {
+                decl,
+                ..
+            })) => {
+                let ident = match decl {
+                    Decl::TsTypeAlias(alias) => Some(&alias.id),
+                    Decl::TsInterface(interface) => Some(&interface.id),
+                    Decl::TsModule(module) => module.id.as_ident(),
+                    _ => None,
+                };
+                if let Some(ident) = ident {
+                    callees.types.insert(ident.to_id(), decl);
+                }
+                continue;
+            }
+            _ => continue,
         };
         let source = import.src.value.to_string_lossy();
         let package = match source.as_ref() {
             "react" => ImportPackage::React,
             "react-dom" => ImportPackage::ReactDom,
-            source if is_path_like_import(source) => continue,
+            "@mui/types" => ImportPackage::MuiTypes,
+            source if is_path_like_import(source) => ImportPackage::Relative,
             source => match npm_import_package_root(source).as_str() {
                 package if is_base_ui_package(package) => ImportPackage::BaseUi,
                 "react" | "react-dom" => continue,
@@ -396,16 +425,14 @@ pub(crate) fn react_wrapper_callees(items: &[ModuleItem]) -> ReactWrapperCallees
                     (&namespace.local, ImportName::Namespace, import.type_only)
                 }
             };
-            if !type_only || package == ImportPackage::React {
-                callees.imports.insert(
-                    local.to_id(),
-                    ReactDiscoveryImport {
-                        package,
-                        name,
-                        type_only,
-                    },
-                );
-            }
+            callees.imports.insert(
+                local.to_id(),
+                ReactDiscoveryImport {
+                    package,
+                    name,
+                    type_only,
+                },
+            );
         }
     }
 
@@ -413,38 +440,200 @@ pub(crate) fn react_wrapper_callees(items: &[ModuleItem]) -> ReactWrapperCallees
 }
 
 impl<'a> ReactWrapperCallees<'a> {
-    pub(crate) fn component_annotation_props<'pat>(
-        &self,
-        pattern: &'pat Pat,
-    ) -> Option<&'pat TsType> {
+    pub(crate) fn component_annotation_props(&self, pattern: &'a Pat) -> Option<&'a TsType> {
+        self.component_annotation(pattern)?.props
+    }
+
+    fn component_annotation(&self, pattern: &'a Pat) -> Option<ComponentType<'a>> {
         let Pat::Ident(binding) = pattern else {
             return None;
         };
-        let TsType::TsTypeRef(reference) = binding.type_ann.as_deref()?.type_ann.as_ref() else {
-            return None;
+        self.component_type(&binding.type_ann.as_ref()?.type_ann)
+    }
+
+    pub(crate) fn declared_component_type(
+        &self,
+        declarator: &'a VarDeclarator,
+    ) -> Option<ComponentType<'a>> {
+        self.component_annotation(&declarator.name)
+            .or_else(|| self.asserted_component_type(declarator.init.as_deref()?))
+    }
+
+    pub(crate) fn asserted_component_type(&self, expr: &'a Expr) -> Option<ComponentType<'a>> {
+        match expr.unwrap_parens() {
+            Expr::TsAs(assertion) => self.component_type(&assertion.type_ann),
+            Expr::TsTypeAssertion(assertion) => self.component_type(&assertion.type_ann),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn add_imported_component(&mut self, id: Id) {
+        self.imported_components.insert(id);
+    }
+
+    pub(crate) fn is_component_interface(&self, declaration: &Decl) -> bool {
+        match declaration {
+            Decl::TsTypeAlias(alias) => self.component_type(&alias.type_ann).is_some(),
+            Decl::TsInterface(interface) => self.interface_props(&interface.body.body).is_some(),
+            _ => false,
+        }
+    }
+
+    fn component_type(&self, annotation: &'a TsType) -> Option<ComponentType<'a>> {
+        let mut ty = annotation;
+        let mut visited = BTreeSet::new();
+        let props = loop {
+            match ty {
+                TsType::TsParenthesizedType(paren) => ty = &paren.type_ann,
+                TsType::TsFnOrConstructorType(TsFnOrConstructorType::TsFnType(function)) => {
+                    break self.callable_props(&function.params, &function.type_ann.type_ann)?;
+                }
+                TsType::TsTypeLit(literal) => break self.interface_props(&literal.members)?,
+                TsType::TsTypeRef(reference) => {
+                    match self.imported_type(&reference.type_name) {
+                        Some((
+                            ImportPackage::React,
+                            "FC"
+                            | "FunctionComponent"
+                            | "ComponentType"
+                            | "ComponentClass"
+                            | "ForwardRefExoticComponent"
+                            | "NamedExoticComponent"
+                            | "ExoticComponent",
+                        )) => {
+                            break reference
+                                .type_params
+                                .as_deref()
+                                .and_then(|args| args.params.first())
+                                .map(Box::as_ref);
+                        }
+                        Some((ImportPackage::MuiTypes, "OverridableComponent")) => break None,
+                        _ => {}
+                    }
+                    let ident = reference.type_name.as_ident()?;
+                    if self.imported_components.contains(&ident.to_id()) {
+                        break None;
+                    }
+                    if !visited.insert(ident.to_id()) {
+                        return None;
+                    }
+                    match self.types.get(&ident.to_id())? {
+                        Decl::TsTypeAlias(alias) => ty = &alias.type_ann,
+                        Decl::TsInterface(interface) => {
+                            break self.interface_props(&interface.body.body)?;
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            }
         };
-        let name = match &reference.type_name {
+        Some(ComponentType {
+            span: annotation.span(),
+            props,
+        })
+    }
+
+    fn interface_props(&self, members: &'a [TsTypeElement]) -> Option<Option<&'a TsType>> {
+        let mut calls = members
+            .iter()
+            .filter_map(TsTypeElement::as_ts_call_signature_decl);
+        let first = calls.next()?;
+        let props = self.callable_props(&first.params, &first.type_ann.as_ref()?.type_ann)?;
+        // Overloads can prove eligibility while leaving the public props ambiguous.
+        let mut overloaded = false;
+        for call in calls {
+            self.callable_props(&call.params, &call.type_ann.as_ref()?.type_ann)?;
+            overloaded = true;
+        }
+        Some(if overloaded { None } else { props })
+    }
+
+    fn callable_props(
+        &self,
+        params: &'a [TsFnParam],
+        result: &TsType,
+    ) -> Option<Option<&'a TsType>> {
+        if !self.element_type(result) {
+            return None;
+        }
+        Some(
+            match params.first() {
+                Some(TsFnParam::Ident(ident)) => ident.type_ann.as_deref(),
+                Some(TsFnParam::Object(object)) => object.type_ann.as_deref(),
+                _ => None,
+            }
+            .map(|annotation| annotation.type_ann.as_ref()),
+        )
+    }
+
+    fn element_type(&self, ty: &TsType) -> bool {
+        match ty {
+            TsType::TsParenthesizedType(paren) => self.element_type(&paren.type_ann),
+            TsType::TsUnionOrIntersectionType(TsUnionOrIntersectionType::TsUnionType(union)) => {
+                let mut results = union.types.iter().filter(|ty| {
+                    !matches!(ty.as_ref(), TsType::TsKeywordType(keyword)
+                        if matches!(keyword.kind, TsKeywordTypeKind::TsNullKeyword | TsKeywordTypeKind::TsUndefinedKeyword))
+                }).peekable();
+                results.peek().is_some() && results.all(|ty| self.element_type(ty))
+            }
+            TsType::TsTypeRef(reference) => {
+                if matches!(
+                    self.imported_type(&reference.type_name),
+                    Some((ImportPackage::React, "ReactElement"))
+                ) {
+                    return true;
+                }
+                let Some(qualified) = reference.type_name.as_ts_qualified_name() else {
+                    return false;
+                };
+                qualified.right.sym == "Element"
+                    && match &qualified.left {
+                        TsEntityName::Ident(jsx) => match self.imports.get(&jsx.to_id()) {
+                            Some(import) => {
+                                import.package == ImportPackage::React
+                                    && matches!(&import.name, ImportName::Named(name) if name == "JSX")
+                            }
+                            None => jsx.sym == "JSX" && !self.types.contains_key(&jsx.to_id()),
+                        },
+                        TsEntityName::TsQualifiedName(jsx) => {
+                            jsx.right.sym == "JSX"
+                                && jsx
+                                    .left
+                                    .as_ident()
+                                    .and_then(|root| self.imports.get(&root.to_id()))
+                                    .is_some_and(|import| {
+                                        import.package == ImportPackage::React
+                                            && matches!(
+                                                import.name,
+                                                ImportName::Default | ImportName::Namespace
+                                            )
+                                    })
+                        }
+                    }
+            }
+            _ => false,
+        }
+    }
+
+    fn imported_type<'name>(
+        &'name self,
+        name: &'name TsEntityName,
+    ) -> Option<(ImportPackage, &'name str)> {
+        match name {
             TsEntityName::Ident(ident) => {
                 let import = self.imports.get(&ident.to_id())?;
                 let ImportName::Named(name) = &import.name else {
                     return None;
                 };
-                (import.package == ImportPackage::React).then_some(name.as_str())?
+                Some((import.package, name))
             }
             TsEntityName::TsQualifiedName(qualified) => {
-                let TsEntityName::Ident(root) = &qualified.left else {
-                    return None;
-                };
-                let import = self.imports.get(&root.to_id())?;
-                (import.package == ImportPackage::React
-                    && matches!(import.name, ImportName::Default | ImportName::Namespace))
-                .then_some(qualified.right.sym.as_ref())?
+                let import = self.imports.get(&qualified.left.as_ident()?.to_id())?;
+                matches!(import.name, ImportName::Default | ImportName::Namespace)
+                    .then_some((import.package, qualified.right.sym.as_ref()))
             }
-        };
-        let [props] = reference.type_params.as_deref()?.params.as_slice() else {
-            return None;
-        };
-        matches!(name, "FC" | "FunctionComponent").then_some(props.as_ref())
+        }
     }
 
     pub(crate) fn returns_component_element(&self, function: &Function) -> bool {
@@ -488,14 +677,34 @@ impl<'a> ReactWrapperCallees<'a> {
             return None;
         }
         let binding = |ident: &swc_ecma_ast::Ident| {
-            let value = self.locals.factory_binding(block, &ident.to_id())?;
+            let id = ident.to_id();
+            let value = match block {
+                Some(block) => self.locals.factory_binding(block, &id),
+                None => self.locals.get(&id),
+            }?;
             value
                 .initialized_before(block, returned, call)
                 .then_some(value)
         };
+        let callback_argument = |expr: &'a Expr| {
+            let Expr::Ident(ident) = expr else {
+                return expr;
+            };
+            let id = ident.to_id();
+            if !self.locals.is_written(&id)
+                && let Some(position) = factory.parameter_position(&id)
+                && let Some(args) = call.args.get(..=position)
+                && args.iter().all(|arg| arg.spread.is_none())
+                && let Some(arg) = args.last()
+                && matches!(arg.expr.unwrap_parens(), Expr::Arrow(_) | Expr::Fn(_))
+            {
+                return arg.expr.unwrap_parens();
+            }
+            expr
+        };
         let value = match returned.unwrap_parens() {
             Expr::Ident(ident) => binding(ident)?,
-            expr @ Expr::Call(_) => LocalValue::Constant(expr),
+            expr @ (Expr::Call(_) | Expr::Arrow(_) | Expr::Fn(_)) => LocalValue::Constant(expr),
             _ => return None,
         };
         match value {
@@ -506,7 +715,7 @@ impl<'a> ReactWrapperCallees<'a> {
                 if expression_returns_jsx(expr) {
                     return Some(LocalValue::Constant(expr));
                 }
-                match self.wrapper_target(expr)? {
+                match self.resolve_wrapper_target(expr, callback_argument)?.0 {
                     Expr::Ident(ident) => match binding(ident)? {
                         value @ LocalValue::Function(function)
                             if function_returns_jsx(function) =>
@@ -533,7 +742,15 @@ impl<'a> ReactWrapperCallees<'a> {
 
     pub(crate) fn wrapper_target_with_props<'expr>(
         &self,
+        expr: &'expr Expr,
+    ) -> Option<(&'expr Expr, Option<&'expr TsType>)> {
+        self.resolve_wrapper_target(expr, |target| target)
+    }
+
+    fn resolve_wrapper_target<'expr>(
+        &self,
         mut expr: &'expr Expr,
+        callback_argument: impl Fn(&'expr Expr) -> &'expr Expr,
     ) -> Option<(&'expr Expr, Option<&'expr TsType>)> {
         loop {
             let Expr::Call(call) = expr.unwrap_parens() else {
@@ -549,7 +766,7 @@ impl<'a> ReactWrapperCallees<'a> {
             if !memo && !self.matches(&call.callee, ImportPackage::React, "forwardRef") {
                 return None;
             }
-            expr = arg.expr.unwrap_parens();
+            expr = callback_argument(arg.expr.unwrap_parens());
             match expr {
                 Expr::Call(_) if memo => continue,
                 Expr::Ident(_) if memo => return Some((expr, None)),
@@ -636,13 +853,31 @@ impl<'a> ReactWrapperCallees<'a> {
 pub(crate) fn local_component_bindings(
     items: &[ModuleItem],
     wrapper_callees: &ReactWrapperCallees<'_>,
+    ambient: bool,
 ) -> BTreeSet<String> {
     let mut detected = BTreeSet::new();
 
     for item in items {
-        collect_jsx_returning_declaration(item, &mut detected, wrapper_callees);
+        if ambient {
+            let declaration = match item {
+                ModuleItem::Stmt(Stmt::Decl(decl)) => decl,
+                ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => &export.decl,
+                _ => continue,
+            };
+            if let Decl::Var(var) = declaration {
+                detected.extend(var.decls.iter().filter_map(|declarator| {
+                    wrapper_callees.declared_component_type(declarator)?;
+                    simple_binding_ident(declarator).map(|(name, _)| name)
+                }));
+            }
+        } else {
+            collect_jsx_returning_declaration(item, &mut detected, wrapper_callees);
+        }
     }
 
+    if ambient {
+        return detected;
+    }
     let mut changed = true;
     while changed {
         changed = false;
@@ -706,7 +941,10 @@ fn collect_decl_component(
                 if let Some((name, _)) = simple_binding_ident(declarator)
                     && (wrapper_callees.is_external_component_alias(var_decl.kind, declarator)
                         || declarator.init.as_deref().is_some_and(|init| {
-                            wrapper_callees.expression_returns_component_element(init)
+                            wrapper_callees
+                                .declared_component_type(declarator)
+                                .is_some()
+                                || wrapper_callees.expression_returns_component_element(init)
                         }))
                 {
                     detected.insert(name);
@@ -773,13 +1011,18 @@ fn detected_wrapper_target<'a>(
     Some(target)
 }
 
-pub(crate) fn default_expression_component(
-    expr: &Expr,
+pub(crate) fn default_expression_component<'a>(
+    expr: &'a Expr,
     detected: &BTreeSet<String>,
-    wrapper_callees: &ReactWrapperCallees<'_>,
+    wrapper_callees: &ReactWrapperCallees<'a>,
 ) -> Option<String> {
     if expression_returns_jsx(expr) {
         return Some(expression_component_name(expr));
+    }
+    if wrapper_callees.asserted_component_type(expr).is_some()
+        || wrapper_callees.factory_component(expr).is_some()
+    {
+        return Some("default".to_owned());
     }
     detected_wrapper_target(expr, detected, wrapper_callees).map(expression_component_name)
 }

@@ -20,13 +20,15 @@ use wax_lang_api::{DiscoverRegistryRequest, DiscoverRegistryResult};
 
 use crate::component_detect::{LocalValue, module_export_name, simple_binding_ident};
 use crate::discover::{
-    DamagedReactSources, ParsedReactSourceFile, ReactDiscoverError, ReactWrapperCallees,
-    collect_and_parse_react_sources, collect_discovery_css_files, react_wrapper_callees,
+    ComponentType, DamagedReactSources, ParsedReactSourceFile, ReactDiscoverError,
+    ReactWrapperCallees, collect_and_parse_react_sources, collect_discovery_css_files,
 };
 use crate::files::is_declaration_file;
 use crate::module_graph::{normalize_relative_path, resolve_path_candidates};
 use crate::palette_discovery::{apply_token_evidence, discover_palette_tokens};
-use crate::public_exports::{PublicBinding, public_bindings, relative_module_path};
+use crate::public_exports::{
+    DiscoverySources, PublicBinding, public_bindings, relative_module_path,
+};
 use crate::swc_parse::ParsedReactModule;
 use crate::tailwind_theme::discover_theme_tokens;
 
@@ -45,6 +47,17 @@ struct PropsDefinition {
 struct ComponentDeclaration {
     fallback_symbol: Option<String>,
     details: RegistryDetails,
+}
+
+impl ComponentDeclaration {
+    fn has_supported_props(&self) -> bool {
+        self.details.status == RegistryExtractionStatus::Complete
+            || self
+                .details
+                .signature
+                .as_ref()
+                .is_some_and(|signature| !signature.parameters.is_empty())
+    }
 }
 
 struct SourceDeclarations<'a> {
@@ -88,7 +101,7 @@ pub fn discover_registry_details(
         .map(|root| repo_root.join(root))
         .collect();
     let mut diagnostics = Vec::new();
-    let (mut parsed_files, mut damaged_paths) =
+    let (parsed_files, damaged_paths) =
         collect_and_parse_react_sources(repo_root, &absolute_roots, true, &mut diagnostics)?;
     let relative_roots: Vec<_> = absolute_roots
         .iter()
@@ -111,10 +124,6 @@ pub fn discover_registry_details(
         })
         .collect();
     let exported_enums = collect_exported_enum_values(&parsed_files, &enums_by_file, &known_files);
-    // Declaration files supply prop types without participating in value discovery.
-    parsed_files.retain(|file| !is_declaration_file(&file.parsed.file));
-    damaged_paths.retain(|path, _| !is_declaration_file(Path::new(path)));
-
     let exports = public_bindings(
         repo_root,
         &absolute_roots,
@@ -132,9 +141,17 @@ pub fn discover_registry_details(
             .entry(binding.declaration_path)
             .or_default()
             .insert(binding.declaration_name.as_str());
+        if let Some((path, name)) = &binding.type_declaration {
+            wanted.entry(path).or_default().insert(name.as_str());
+        }
     }
+    let sources = DiscoverySources::new(&parsed_files, &damaged_paths);
     let declarations = parsed_files
         .iter()
+        .filter(|file| {
+            !is_declaration_file(&file.parsed.file)
+                || wanted.contains_key(file.parsed.file.as_path())
+        })
         .map(|file| {
             let path = file.parsed.file.as_path();
             let mut enum_values = enums_by_file.remove(path).unwrap_or_default();
@@ -155,6 +172,7 @@ pub fn discover_registry_details(
                         wanted.get(path),
                         &imports,
                         &enum_values,
+                        &sources.callees(file),
                     ),
                 },
             )
@@ -200,16 +218,27 @@ struct ComponentImpl<'a> {
     props_type: Option<&'a TsType>,
 }
 
+impl<'a> From<ComponentType<'a>> for ComponentImpl<'a> {
+    fn from(evidence: ComponentType<'a>) -> Self {
+        Self {
+            signature_span: Some(evidence.span),
+            parameter: None,
+            props_type: evidence.props,
+        }
+    }
+}
+
 fn component_declarations(
     parsed: &ParsedReactModule,
     public_names: Option<&BTreeSet<&str>>,
     imports: &ImportPackages,
     enum_values: &EnumValues,
+    wrapper_callees: &ReactWrapperCallees<'_>,
 ) -> BTreeMap<String, ComponentDeclaration> {
     let variants = collect_variant_definitions(parsed);
     let props = collect_props_definitions(parsed, imports, enum_values, &variants);
-    let wrapper_callees = react_wrapper_callees(&parsed.module.body);
-    let locals = local_component_impls(parsed, &wrapper_callees);
+    let ambient = is_declaration_file(&parsed.file);
+    let locals = local_component_impls(parsed, wrapper_callees);
     let named_exports = local_named_value_exports(&parsed.module.body);
     let mut declarations = BTreeMap::new();
     let mut record = |name: String, fallback_symbol, span, implementation: ComponentImpl<'_>| {
@@ -243,8 +272,9 @@ fn component_declarations(
             let is_direct = |symbol: &str| directly_exported || named_exports.contains(symbol);
             match decl {
                 Decl::Fn(function)
-                    if (directly_exported
-                        || (!function.declare && function.function.body.is_some()))
+                    if !ambient
+                        && (directly_exported
+                            || (!function.declare && function.function.body.is_some()))
                         && (is_direct(function.ident.sym.as_ref())
                             || is_public(function.ident.sym.as_ref())) =>
                 {
@@ -263,7 +293,7 @@ fn component_declarations(
                         },
                     );
                 }
-                Decl::Class(class) if is_public(class.ident.sym.as_ref()) => {
+                Decl::Class(class) if !ambient && is_public(class.ident.sym.as_ref()) => {
                     record(
                         class.ident.sym.to_string(),
                         is_direct(class.ident.sym.as_ref()).then(|| class.ident.sym.to_string()),
@@ -271,15 +301,26 @@ fn component_declarations(
                         class_implementation(span, &class.class),
                     );
                 }
-                Decl::Var(variable) if directly_exported || !variable.declare => {
+                Decl::Var(variable) if ambient || directly_exported || !variable.declare => {
                     for declarator in &variable.decls {
                         let Some((name, _)) = simple_binding_ident(declarator) else {
                             continue;
                         };
+                        if ambient {
+                            if is_public(&name)
+                                && let Some(evidence) =
+                                    wrapper_callees.declared_component_type(declarator)
+                            {
+                                record(name, None, span, evidence.into());
+                            }
+                            continue;
+                        }
                         if !is_direct(&name) && !is_public(&name) {
                             continue;
                         }
-                        if is_public(&name)
+                        let evidence = wrapper_callees.declared_component_type(declarator);
+                        if evidence.is_none()
+                            && is_public(&name)
                             && wrapper_callees
                                 .is_external_component_alias(variable.kind, declarator)
                         {
@@ -304,12 +345,22 @@ fn component_declarations(
                         } else {
                             span
                         };
-                        if let Some(mut implementation) =
-                            component_impl_from_expr(init, span, &locals, &wrapper_callees)
-                        {
-                            implementation.props_type = wrapper_callees
-                                .component_annotation_props(&declarator.name)
-                                .or(implementation.props_type);
+                        let implementation =
+                            component_impl_from_expr(init, span, &locals, wrapper_callees);
+                        let implementation = match (implementation, evidence) {
+                            (Some(mut implementation), evidence) => {
+                                implementation.props_type = evidence
+                                    .and_then(|ty| ty.props)
+                                    .or(implementation.props_type);
+                                if implementation.signature_span.is_none() {
+                                    implementation.signature_span = evidence.map(|ty| ty.span);
+                                }
+                                Some(implementation)
+                            }
+                            (None, Some(evidence)) if is_public(&name) => Some(evidence.into()),
+                            _ => None,
+                        };
+                        if let Some(implementation) = implementation {
                             let fallback = is_direct(&name).then(|| name.clone());
                             record(name, fallback, span, implementation);
                         }
@@ -317,6 +368,9 @@ fn component_declarations(
                 }
                 _ => {}
             }
+            continue;
+        }
+        if ambient {
             continue;
         }
 
@@ -367,14 +421,24 @@ fn component_declarations(
             {
                 let span = default_expr.span;
                 if let Some((fallback, implementation)) =
-                    react_wrapper_component(&default_expr.expr, span, &locals, &wrapper_callees)
+                    react_wrapper_component(&default_expr.expr, span, &locals, wrapper_callees)
                 {
                     if fallback.is_some() || is_public("default") {
                         record("default".to_owned(), fallback, span, implementation);
                     }
                 } else if is_public("default")
-                    && let Some(implementation) =
-                        inline_function_component(&default_expr.expr, span)
+                    && let Some(implementation) = wrapper_callees
+                        .asserted_component_type(&default_expr.expr)
+                        .map(ComponentImpl::from)
+                        .or_else(|| inline_function_component(&default_expr.expr, span))
+                        .or_else(|| {
+                            component_impl_from_expr(
+                                &default_expr.expr,
+                                span,
+                                &locals,
+                                wrapper_callees,
+                            )
+                        })
                 {
                     record("default".to_owned(), None, span, implementation);
                 }
@@ -1660,10 +1724,18 @@ fn enrich_components(
                     && matches_package(binding.package)
             })
             .find_map(|binding| {
-                declarations
-                    .get(binding.declaration_path)?
-                    .by_name
-                    .get(&binding.declaration_name)
+                let runtime = declarations
+                    .get(binding.declaration_path)
+                    .and_then(|file| file.by_name.get(&binding.declaration_name));
+                let typed = binding
+                    .type_declaration
+                    .as_ref()
+                    .and_then(|(path, name)| declarations.get(path)?.by_name.get(name));
+                typed
+                    .filter(|declaration| declaration.has_supported_props())
+                    .or(runtime.filter(|declaration| declaration.has_supported_props()))
+                    .or(typed)
+                    .or(runtime)
             });
         let declaration = public.or_else(|| {
             let mut candidates = declarations

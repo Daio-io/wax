@@ -3463,6 +3463,307 @@ export const Nested = React.forwardRef(() => {
 }
 
 #[test]
+fn discovers_factory_values_with_explicit_component_types() -> io::Result<()> {
+    let files = [(
+        "src/index.tsx",
+        r#"import type React, { FC as ReactComponent, ReactElement } from 'react';
+import type { OverridableComponent as Overridable } from '@mui/types';
+import { make } from 'factory';
+type Props = { label: string };
+type Renderer = (props: Props) => ReactElement | null;
+interface Callable { (props: Props): React.JSX.Element; }
+type FakeComponent = (config: Props) => number;
+type OverridableComponent = { value: number };
+export const Annotated: ReactComponent<Props> = make('config');
+export const Asserted = (make('config') as Renderer);
+export const CallableValue: Callable = make('config');
+export const Grid = make('config') as Overridable<GridTypeMap>;
+export const Utility = make('config');
+export const Misleading = make('config') as FakeComponent;
+export const WrongPackage = make('config') as OverridableComponent;
+export type { Callable as TypesOnly };
+const Private: ReactComponent<Props> = make('config');
+"#,
+    )];
+    assert_eq!(
+        discover_files(&["src"], &files)?.symbols(),
+        ["Annotated", "Asserted", "CallableValue", "Grid"]
+    );
+    Ok(())
+}
+
+#[test]
+fn type_and_enum_reexports_do_not_emit_unresolved_export_diagnostics() -> io::Result<()> {
+    let result = details_for_files(
+        &["src"],
+        &[
+            (
+                "src/index.ts",
+                "export { Button, ButtonProps, Size } from './button';",
+            ),
+            (
+                "src/button.tsx",
+                "export function Button() { return <button />; } export interface ButtonProps { label: string } export enum Size { Small, Large }",
+            ),
+        ],
+        serde_json::json!([{"id": "button", "symbol": "Button"}]),
+    )?;
+    assert!(result.diagnostics.is_empty());
+    Ok(())
+}
+
+#[test]
+fn callable_types_require_react_jsx_element_evidence() -> io::Result<()> {
+    let files = [(
+        "src/index.tsx",
+        r#"import type * as JSX from 'other';
+import type { JSX as ReactJSX } from 'react';
+type Foreign = () => JSX.Element;
+type ReactRenderer = () => ReactJSX.Element;
+export const ForeignValue: Foreign = make();
+export const ReactValue: ReactRenderer = make();
+"#,
+    )];
+    assert_eq!(discover_files(&["src"], &files)?.symbols(), ["ReactValue"]);
+    Ok(())
+}
+
+#[test]
+fn rich_discovery_uses_the_factory_result_type_for_props() -> io::Result<()> {
+    let result = details_for_files(
+        &["src"],
+        &[(
+            "src/index.tsx",
+            r#"import type { ReactElement } from 'react';
+import type { OverridableComponent } from '@mui/types';
+import { make } from 'factory';
+interface Renderer { (props: { label: string }): ReactElement; }
+export const Panel = make({ setting: true }) as Renderer;
+export const Grid = make({ setting: true }) as OverridableComponent<GridTypeMap>;
+"#,
+        )],
+        serde_json::json!([{"id": "panel", "symbol": "Panel"}, {"id": "grid", "symbol": "Grid"}]),
+    )?;
+    let panel = result.document.components[0].details.as_ref().unwrap();
+    let signature = panel.signature.as_ref().unwrap();
+    assert_eq!(signature.type_text.as_deref(), Some("Renderer"));
+    assert_eq!(signature.parameters[0].name, "label");
+    assert_eq!(panel.source_evidence.as_ref().unwrap().start_line, Some(5));
+    let grid = result.document.components[1].details.as_ref().unwrap();
+    assert_eq!(grid.status, wax_contract::RegistryExtractionStatus::Partial);
+    assert!(grid.signature.as_ref().unwrap().parameters.is_empty());
+    assert_eq!(grid.source_evidence.as_ref().unwrap().start_line, Some(6));
+    Ok(())
+}
+
+#[test]
+fn discovers_runtime_exports_proven_by_public_sibling_declarations() -> io::Result<()> {
+    let files = [
+        (
+            "src/index.js",
+            "export { default as Stack, Hidden, Other } from './stack';",
+        ),
+        (
+            "src/stack.js",
+            "const Stack = make({ option: true }); export default Stack; export const Hidden = make(); export const Other = make();",
+        ),
+        (
+            "src/stack.d.ts",
+            r#"import type { Renderer } from './renderer';
+declare const LocalStack: Renderer;
+export default LocalStack;
+declare const Hidden: Renderer;
+declare const Other: Renderer;
+export type { Other };
+export declare const DeclarationOnly: Renderer;
+"#,
+        ),
+        (
+            "src/renderer.ts",
+            "import type * as React from 'react'; export interface Renderer { (props: { direction: string }): React.JSX.Element | null }",
+        ),
+        (
+            "src/unrelated.d.ts",
+            "import type { FC } from 'react'; export declare const Hidden: FC;",
+        ),
+    ];
+    assert_eq!(discover_files(&["src"], &files)?.symbols(), ["Stack"]);
+    Ok(())
+}
+
+#[test]
+fn rich_discovery_reads_public_props_from_a_sibling_declaration() -> io::Result<()> {
+    let result = details_for_files(
+        &["src"],
+        &[
+            (
+                "src/index.js",
+                "export { default as Panel } from './widget.js';",
+            ),
+            ("src/widget.js", "export default make({ setting: true });"),
+            (
+                "src/widget.d.ts",
+                r#"import type { FC } from 'react';
+/** Displays an alert. */
+declare const Widget: FC<{ message: string }>;
+export default Widget;
+"#,
+            ),
+        ],
+        serde_json::json!([{"id": "panel", "symbol": "Panel"}]),
+    )?;
+    let details = result.document.components[0].details.as_ref().unwrap();
+    assert_eq!(details.documentation.as_deref(), Some("Displays an alert."));
+    assert_eq!(
+        details.source_evidence.as_ref().unwrap().path,
+        "src/widget.d.ts"
+    );
+    let signature = details.signature.as_ref().unwrap();
+    assert_eq!(signature.parameters[0].name, "message");
+    Ok(())
+}
+
+#[test]
+fn rich_discovery_keeps_proven_runtime_props_when_declaration_props_are_opaque() -> io::Result<()> {
+    let result = details_for_files(
+        &["src"],
+        &[
+            ("src/index.ts", "export { Panel } from './panel';"),
+            (
+                "src/panel.tsx",
+                "export const Panel = ({ label }: { label: string }) => <div>{label}</div>;",
+            ),
+            (
+                "src/panel.d.ts",
+                "import type { OverridableComponent } from '@mui/types'; export declare const Panel: OverridableComponent<PanelTypeMap>;",
+            ),
+        ],
+        serde_json::json!([{"id": "panel", "symbol": "Panel"}]),
+    )?;
+    let details = result.document.components[0].details.as_ref().unwrap();
+    let signature = details.signature.as_ref().unwrap();
+    assert_eq!(signature.parameters[0].name, "label");
+    assert_eq!(
+        details.source_evidence.as_ref().unwrap().path,
+        "src/panel.tsx"
+    );
+    Ok(())
+}
+
+#[test]
+fn discovers_manifest_mapped_types_only_for_matching_runtime_exports() -> io::Result<()> {
+    let files = [
+        (
+            "pkg/package.json",
+            r#"{"name":"pkg","exports":{".":{"types":"./types/api.d.ts","import":"./src/api.ts"}}}"#,
+        ),
+        (
+            "pkg/src/api.ts",
+            "export { default as Grid } from './grid.js'; export type { Phantom } from './ghost';",
+        ),
+        ("pkg/src/grid.js", "export default make({ setting: true });"),
+        (
+            "pkg/types/api.d.ts",
+            "export { Widget as Grid } from './widget.js'; export { Phantom } from './ghost';",
+        ),
+        (
+            "pkg/types/widget.d.ts",
+            "import type { ComponentType as Render } from 'react'; export declare const Widget: Render<{ label: string }>;",
+        ),
+        (
+            "pkg/types/ghost.d.ts",
+            "import type { FC } from 'react'; export declare const Phantom: FC;",
+        ),
+    ];
+    assert_eq!(discover_files(&["pkg"], &files)?.symbols(), ["Grid"]);
+    assert!(discover_files(&["pkg/src"], &files)?.symbols().is_empty());
+    Ok(())
+}
+
+#[test]
+fn discovers_jsx_callbacks_returned_by_source_resolved_wrappers() -> io::Result<()> {
+    let files = [(
+        "src/index.tsx",
+        r#"import { forwardRef, memo } from 'react';
+import { factory as foreign } from 'other';
+function create(setting: string, render) {
+    const Component = memo(forwardRef(render));
+    return Component;
+}
+const wrap = (render) => memo(render);
+function replace(render) {
+    render = utility;
+    return memo(render);
+}
+function ignore(render) { return () => 42; }
+export const Panel = create('debug', ({ label }: { label: string }) => <div>{label}</div>);
+export const Arrow = wrap(() => <div />);
+export const Reassigned = replace(() => <div />);
+export const Utility = create('debug', () => 42);
+export const Ignored = ignore(() => <div />);
+export const Foreign = foreign(() => <div />);
+"#,
+    )];
+    assert_eq!(
+        discover_files(&["src"], &files)?.symbols(),
+        ["Arrow", "Panel"]
+    );
+    let result = details_for_files(
+        &["src"],
+        &files,
+        serde_json::json!([{"id": "panel", "symbol": "Panel"}]),
+    )?;
+    let details = result.document.components[0].details.as_ref().unwrap();
+    assert_eq!(
+        details.status,
+        wax_contract::RegistryExtractionStatus::Partial
+    );
+    let signature = details.signature.as_ref().unwrap();
+    let names: Vec<_> = signature
+        .parameters
+        .iter()
+        .map(|param| param.name.as_str())
+        .collect();
+    assert_eq!(names, ["label"]);
+    Ok(())
+}
+
+#[test]
+fn excludes_type_evidence_from_unreachable_barrels() -> io::Result<()> {
+    let files = [
+        ("src/index.js", "export { Panel } from './panel';"),
+        ("src/panel.js", "export const Panel = make();"),
+        ("src/private.js", "export { Panel } from './panel';"),
+        (
+            "src/private.d.ts",
+            "import type { FC } from 'react'; export declare const Panel: FC;",
+        ),
+    ];
+    assert!(discover_files(&["src"], &files)?.symbols().is_empty());
+    Ok(())
+}
+
+#[test]
+fn excludes_declared_values_without_a_runtime_binding() -> io::Result<()> {
+    let files = [
+        (
+            "src/index.ts",
+            "export { Phantom, Overloaded } from './module';",
+        ),
+        (
+            "src/module.ts",
+            "export declare const Phantom: unknown; export declare function Overloaded(): unknown;",
+        ),
+        (
+            "src/module.d.ts",
+            "import type { FC } from 'react'; export declare const Phantom: FC; export declare const Overloaded: FC;",
+        ),
+    ];
+    assert!(discover_files(&["src"], &files)?.symbols().is_empty());
+    Ok(())
+}
+
+#[test]
 fn discovers_factory_exports_with_one_statically_known_return() -> io::Result<()> {
     let files = [
         ("src/index.ts", "export * from './slot';"),
