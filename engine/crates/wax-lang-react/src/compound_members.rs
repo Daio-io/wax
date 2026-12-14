@@ -283,16 +283,12 @@ impl OtherWrites<'_, '_> {
         while let Some(target) = self.aliases.get(&id) {
             id = target.clone();
         }
-        let Some(owner) = self
-            .members
-            .owner(&Ident {
-                sym: id.0,
-                span: parent.span,
-                optional: false,
-            })
-            .as_ident()
-            .and_then(|parent| self.members.owner(parent))
-        else {
+        let Some(owner) = self.members.owner(&Ident {
+            span: parent.span,
+            ctxt: id.1,
+            sym: id.0,
+            optional: false,
+        }) else {
             return;
         };
         let property = match &member.prop {
