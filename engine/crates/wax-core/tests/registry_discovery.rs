@@ -1981,3 +1981,39 @@ esac
         assert_eq!(snapshot(), before);
     }
 }
+
+#[test]
+fn generated_react_ids_preserve_dotted_component_paths() {
+    let repo = TestRepo::new("registry-discovery-dotted-react-ids");
+    let source_root = repo.path().join("src");
+    fs::create_dir_all(&source_root).unwrap();
+    let wax_home = install_discover_fixture_pack(
+        "react",
+        "0.1.0",
+        r#"{"type":"discover_symbols","api_version":1,"language_id":"react","symbols":["Combobox.ClearButton","ComboboxClearButton"],"diagnostics":[]}"#,
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    );
+
+    let result = discover_registry(RegistryDiscoverOptions {
+        wax_home: Some(WaxHome::new(wax_home.path())),
+        repo_root: repo.path(),
+        language_id: "react",
+        roots: vec![source_root],
+        dry_run: true,
+        force: false,
+        design_system_id: None,
+        design_system_name: None,
+    })
+    .unwrap();
+
+    let ids: Vec<_> = result.registry["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|component| component["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        ["ds.combobox.clear-button", "ds.combobox-clear-button"]
+    );
+}

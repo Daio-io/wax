@@ -9,15 +9,18 @@ use std::rc::Rc;
 use serde_json::Value;
 use swc_common::{Span, Spanned};
 use swc_ecma_ast::{
-    Decl, DefaultDecl, ExportSpecifier, Expr, ImportSpecifier, ModuleDecl, ModuleItem, Stmt,
+    BlockStmtOrExpr, Decl, DefaultDecl, ExportSpecifier, Expr, Ident, ImportSpecifier, Lit,
+    ModuleDecl, ModuleItem, Stmt, TsTypeQueryExpr, VarDeclarator,
 };
 use wax_contract::{Diagnostic, DiagnosticSeverity, react_default_import_package};
 
 use crate::component_detect::{class_returns_jsx, is_pascal_case, module_export_name};
 
+use crate::component_scope::peel_expr;
+use crate::compound_members::{CompoundMembers, MemberValue};
 use crate::discover::{
-    DamagedReactSources, ParsedReactSourceFile, ReactWrapperCallees, default_expression_component,
-    local_component_bindings, react_wrapper_callees,
+    ComponentType, DamagedReactSources, ParsedReactSourceFile, ReactWrapperCallees,
+    default_expression_component, local_component_bindings, react_wrapper_callees,
 };
 use crate::files::is_declaration_file;
 use crate::module_graph::{
@@ -240,6 +243,7 @@ pub(crate) struct PublicBinding<'a> {
     pub declaration_path: &'a Path,
     pub declaration_name: String,
     pub type_declaration: Option<(&'a Path, String)>,
+    pub initializer: Option<(&'a Expr, Option<ComponentType<'a>>)>,
 }
 
 enum Target {
@@ -289,6 +293,10 @@ struct ModuleExports<'a> {
     imports: BTreeMap<String, Target>,
     exports: BTreeMap<String, Target>,
     stars: Vec<Edge>,
+    compound: CompoundMembers<'a>,
+    wrappers: ReactWrapperCallees<'a>,
+    variables: BTreeMap<&'a str, &'a VarDeclarator>,
+    top_level: swc_common::SyntaxContext,
 }
 
 impl<'a> ModuleExports<'a> {
@@ -309,6 +317,10 @@ impl<'a> ModuleExports<'a> {
             imports: BTreeMap::new(),
             exports: BTreeMap::new(),
             stars: Vec::new(),
+            compound: CompoundMembers::new(file),
+            wrappers,
+            variables: BTreeMap::new(),
+            top_level: file.binding_contexts.1,
         };
         let has_value = |decl: &Decl| {
             ambient
@@ -320,6 +332,17 @@ impl<'a> ModuleExports<'a> {
                 }
         };
         for item in items {
+            if let Some(Decl::Var(var)) = match item {
+                ModuleItem::Stmt(Stmt::Decl(decl)) => Some(decl),
+                ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => Some(&export.decl),
+                _ => None,
+            } {
+                record.variables.extend(
+                    var.decls
+                        .iter()
+                        .filter_map(|decl| Some((decl.name.as_ident()?.id.sym.as_ref(), decl))),
+                );
+            }
             match item {
                 ModuleItem::Stmt(Stmt::Decl(decl)) if has_value(decl) => {
                     record.locals.extend(declared_names(decl));
@@ -340,7 +363,9 @@ impl<'a> ModuleExports<'a> {
                         {
                             (
                                 &function.ident,
-                                wrappers.returns_component_element(&function.function),
+                                record
+                                    .wrappers
+                                    .returns_component_element(&function.function),
                             )
                         }
                         DefaultDecl::Class(class) => {
@@ -367,7 +392,7 @@ impl<'a> ModuleExports<'a> {
                         record.default_name = default_expression_component(
                             &export.expr,
                             &record.components,
-                            &wrappers,
+                            &record.wrappers,
                         );
                         if record.default_name.is_some() {
                             record.components.insert("default".to_owned());
@@ -459,7 +484,29 @@ impl<'a> ModuleExports<'a> {
                 _ => {}
             }
         }
+        record.compound.mark_reassigned(
+            record.locals.iter().chain(record.imports.keys()),
+            &record.wrappers,
+        );
         record
+    }
+    fn is_typed_null_slot(&self, name: &str) -> bool {
+        let Some(Expr::Arrow(arrow)) = self
+            .variables
+            .get(name)
+            .and_then(|declaration| declaration.init.as_deref())
+            .map(peel_expr)
+        else {
+            return false;
+        };
+        !arrow.is_async
+            && arrow
+                .params
+                .first()
+                .and_then(|param| param.as_ident())
+                .is_some_and(|param| param.type_ann.is_some())
+            && matches!(&*arrow.body, BlockStmtOrExpr::Expr(expr)
+                if matches!(peel_expr(expr), Expr::Lit(Lit::Null(_))))
     }
 }
 
@@ -653,12 +700,8 @@ pub(crate) fn public_bindings<'a>(
         binding.type_declaration = type_declarations
             .get(&key)
             .map(|&(path, name)| (path, name.to_owned()));
-        if binding.type_declaration.is_none()
-            && !modules[binding.declaration_path].components.contains(key.1)
-        {
-            binding.component_symbol = None;
-        }
     }
+    traversal.expand_component_members(&type_declarations);
     let default_subpaths = default_subpaths(
         &entries,
         &sources,
@@ -964,6 +1007,7 @@ impl<'graph, 'files> ExportTraversal<'graph, 'files> {
                         declaration_path: module,
                         declaration_name: local.to_owned(),
                         type_declaration: None,
+                        initializer: None,
                     });
                 }
                 Err(ambiguity) => {
@@ -979,6 +1023,183 @@ impl<'graph, 'files> ExportTraversal<'graph, 'files> {
             }
         }
         self.active_namespaces.remove(module);
+    }
+
+    fn expand_component_members(&mut self, types: &BTreeMap<(&Path, &str), (&'files Path, &str)>) {
+        let mut members = Vec::new();
+        for mut binding in std::mem::take(&mut self.bindings) {
+            let path = binding.declaration_path;
+            let name = binding.declaration_name.as_str();
+            let record = &self.modules[path];
+            let properties = record.compound.properties(name);
+            if binding.type_declaration.is_none() && !record.components.contains(name) {
+                let factory = properties
+                    .is_some()
+                    .then(|| self.compound_factory_callback(path, name))
+                    .flatten();
+                let proven_alias = properties.is_some()
+                    && record
+                        .compound
+                        .alias_root(name)
+                        .filter(|root| *root != name)
+                        .and_then(|root| self.resolve_local_value(path, root))
+                        .is_some_and(|origin| match origin {
+                            Origin::Declaration { module, name } => {
+                                !self.modules[module].compound.is_reassigned(name)
+                                    && (self.modules[module].components.contains(name)
+                                        || types.contains_key(&(module, name))
+                                        || self.compound_factory_callback(module, name).is_some())
+                            }
+                            Origin::Namespace(_) => false,
+                        });
+                if let Some(callback) = factory {
+                    binding.initializer = Some((callback, None));
+                } else if !proven_alias {
+                    binding.component_symbol = None;
+                }
+            }
+            if let (Some(parent), Some(properties)) = (&binding.component_symbol, properties) {
+                for (property, value) in properties {
+                    if !is_pascal_case(property) || !property.chars().all(Ident::is_valid_continue)
+                    {
+                        continue;
+                    }
+                    let symbol = format!("{parent}.{property}");
+                    let origin = value
+                        .reference()
+                        .and_then(|ident| self.resolve_local_value(path, ident.sym.as_ref()));
+                    let public_type = record.variables.get(name).and_then(|declaration| {
+                        record
+                            .wrappers
+                            .static_member_annotation(declaration, property)
+                    });
+                    // Configuration slots such as Table.Column may render null. Require
+                    // typed props and a public type query for the actual assigned binding.
+                    let typed_null_slot = public_type.and_then(|ty| ty.as_ts_type_query())
+                        .zip(value.reference()).is_some_and(|(query, value)| {
+                            matches!(&query.expr_name, TsTypeQueryExpr::TsEntityName(entity)
+                                if entity.as_ident().is_some_and(|ident| ident.to_id() == value.to_id()))
+                        });
+                    let (declaration_path, declaration_name, type_declaration, initializer) =
+                        match origin {
+                            Some(Origin::Declaration { module, name })
+                                if !self.modules[module].compound.is_reassigned(name)
+                                    && (self.modules[module].components.contains(name)
+                                        || types.contains_key(&(module, name))
+                                        || (typed_null_slot
+                                            && self.modules[module].is_typed_null_slot(name))) =>
+                            {
+                                let typed = types
+                                    .get(&(module, name))
+                                    .map(|&(path, name)| (path, name.to_owned()));
+                                (module, name.to_owned(), typed, None)
+                            }
+                            Some(Origin::Declaration { module, name })
+                                if let Some(callback) =
+                                    self.compound_factory_callback(module, name) =>
+                            {
+                                (module, name.to_owned(), None, Some((callback, None)))
+                            }
+                            _ if let MemberValue::Expression(expr) = value => {
+                                let public_type = record
+                                    .wrappers
+                                    .asserted_component_type(expr)
+                                    .or_else(|| record.wrappers.component_type(public_type?));
+                                if public_type.is_none()
+                                    && default_expression_component(
+                                        peel_expr(expr),
+                                        &record.components,
+                                        &record.wrappers,
+                                    )
+                                    .is_none()
+                                    && !record
+                                        .wrappers
+                                        .expression_returns_component_element(peel_expr(expr))
+                                {
+                                    continue;
+                                }
+                                (path, symbol.clone(), None, Some((expr, public_type)))
+                            }
+                            _ => continue,
+                        };
+                    members.push(PublicBinding {
+                        component_symbol: Some(symbol.clone()),
+                        symbol,
+                        package: binding.package,
+                        declaration_path,
+                        declaration_name,
+                        type_declaration,
+                        initializer,
+                    });
+                }
+            }
+            self.bindings.push(binding);
+        }
+        self.bindings.extend(members);
+    }
+
+    fn compound_factory_callback(
+        &mut self,
+        module: &'files Path,
+        name: &str,
+    ) -> Option<&'files Expr> {
+        let record = &self.modules[module];
+        if record.compound.is_reassigned(name) {
+            return None;
+        }
+        let Expr::Call(call) = peel_expr(record.variables.get(name)?.init.as_deref()?) else {
+            return None;
+        };
+        let callee = peel_expr(call.callee.as_expr()?).as_ident()?;
+        if !record.imports.contains_key(callee.sym.as_ref()) {
+            return None;
+        }
+        let Origin::Declaration {
+            module: factory_module,
+            name: factory_name,
+        } = self.resolve_local_value(module, callee.sym.as_ref())?
+        else {
+            return None;
+        };
+        let factory = &self.modules[factory_module];
+        if factory.package_directory != record.package_directory {
+            return None;
+        }
+        let position = factory
+            .wrappers
+            .returned_factory_parameter(&(factory_name.into(), factory.top_level))?;
+        let args = call.args.get(..=position)?;
+        let argument = args.last()?;
+        let callback = peel_expr(&argument.expr);
+        (args.iter().all(|arg| arg.spread.is_none())
+            && matches!(callback, Expr::Arrow(_) | Expr::Fn(_))
+            && record
+                .wrappers
+                .expression_returns_component_element(callback))
+        .then_some(callback)
+    }
+
+    fn resolve_local_value(
+        &mut self,
+        module: &'files Path,
+        name: &str,
+    ) -> Option<Origin<'files, 'graph>> {
+        let record = &self.modules[module];
+        let name = if record.components.contains(name) {
+            name
+        } else {
+            record.compound.alias_root(name)?
+        };
+        match record.imports.get(name) {
+            Some(Target::Remote { edge, name }) => self
+                .follow_edge(record, edge, name.as_deref(), &mut BTreeSet::new())
+                .ok()
+                .flatten(),
+            _ => record
+                .locals
+                .get(name)
+                .map(|name| Origin::Declaration { module, name }),
+        }
     }
 
     fn export_names(

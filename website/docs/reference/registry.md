@@ -166,6 +166,14 @@ public TypeScript declaration, or a local factory proven to return a JSX
 component. Discovery reports partial details when it can identify the component
 but cannot extract its public props.
 
+### React compound components
+
+React discovery includes statically assigned component members such as
+`Input.Search` and `AppShell.Main` when it can prove both the parent and the
+member are JSX-capable. A public re-export determines the parent spelling.
+Discovery keeps the member's own source evidence and generates IDs with the JSX
+path boundary intact, such as `ds.input.search`.
+
 ### React palette tokens
 
 `wax registry discover` for React reads module-level `const` palettes exported

@@ -880,3 +880,115 @@ fn discovered_default_subpath_resolves_a_renamed_consumer_import() {
         [all_imports[1], all_imports[2]]
     );
 }
+
+#[test]
+fn discovered_compound_members_resolve_named_and_namespace_jsx() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    for (path, contents) in [
+        ("design-system/package.json", r#"{"name":"@acme/ui"}"#),
+        (
+            "design-system/index.ts",
+            "export { Compound as Input, Select, Table, AppShell } from './components';",
+        ),
+        (
+            "design-system/components.tsx",
+            r#"
+function InternalInput() { return <input />; }
+export const Compound = InternalInput as typeof InternalInput;
+function Search() { return <input type="search" />; }
+Compound.Search = Search;
+Compound.Size = 12;
+export function Select() { return <select />; }
+Object.assign(Select, { Option: () => <option /> });
+export function Table() { return <table />; }
+Table.Column = () => <td />;
+export function AppShell() { return <section />; }
+AppShell.Main = () => <main />;
+function Private() { return <section />; }
+Private.Search = Search;
+export function Dynamic() { return <section />; }
+Dynamic[key] = Search;
+"#,
+        ),
+        (
+            "src/Screen.tsx",
+            r#"
+import { Input as Field, Select, Table, Dynamic } from '@acme/ui';
+import * as UI from '@acme/ui';
+import { Input } from '@other/ui';
+export const Screen = () => <>
+  <Field.Search /><Select.Option /><Table.Column /><UI.AppShell.Main />
+  <Input.Search /><Field.Size /><UI.Private.Search /><Dynamic.Search />
+</>;
+"#,
+        ),
+    ] {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+    let mut scan = scan_request(root, "discovered-compound");
+    scan.config.remove("packages");
+    let language = ReactLanguage::new();
+    let roots = vec!["design-system".to_owned()];
+    let discovered = language
+        .discover(&wax_lang_api::DiscoverRequest {
+            request_type: wax_lang_api::DiscoverRequestType::Discover,
+            api_version: WIRE_API_VERSION,
+            language_id: scan.language_id.clone(),
+            repo_root: scan.repo_root.clone(),
+            roots,
+        })
+        .unwrap();
+    let components: Vec<_> = discovered
+        .components
+        .iter()
+        .map(|component| {
+            serde_json::json!({
+                "id": component.symbol,
+                "symbol": component.symbol,
+                "package": component.package,
+            })
+        })
+        .collect();
+    std::fs::write(
+        root.join("design-system/registry.json"),
+        serde_json::to_vec(&serde_json::json!({"schema_version": 1, "components": components}))
+            .unwrap(),
+    )
+    .unwrap();
+
+    let facts = language.scan(&scan).unwrap();
+    assert_eq!(
+        facts.status,
+        wax_contract::ScanStatus::Complete,
+        "{:?}",
+        facts.diagnostics
+    );
+    assert_eq!(
+        resolved_components(&facts),
+        [
+            (
+                "Field.Search",
+                "ds.Input.Search",
+                Some("@acme/ui#Input.Search")
+            ),
+            (
+                "Select.Option",
+                "ds.Select.Option",
+                Some("@acme/ui#Select.Option")
+            ),
+            (
+                "Table.Column",
+                "ds.Table.Column",
+                Some("@acme/ui#Table.Column")
+            ),
+            (
+                "UI.AppShell.Main",
+                "ds.AppShell.Main",
+                Some("@acme/ui#AppShell.Main")
+            ),
+        ]
+    );
+}

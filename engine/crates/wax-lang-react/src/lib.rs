@@ -27,6 +27,7 @@
 
 mod component_detect;
 mod component_scope;
+mod compound_members;
 mod config;
 mod css_token_extract;
 mod diagnostics;
