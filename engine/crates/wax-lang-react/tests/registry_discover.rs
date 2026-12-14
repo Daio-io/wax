@@ -5033,10 +5033,19 @@ fn invalidates_compound_members_written_through_block_local_aliases() -> io::Res
 #[test]
 fn discovers_compound_members_attached_in_a_reexporting_barrel() -> io::Result<()> {
     let files = [
-        ("src/index.ts", "import { Input } from './input'; const Search = () => <input />; Input.Search = Search; export { Input };"),
-        ("src/input.tsx", "export function Input() { return <input />; }"),
+        (
+            "src/index.ts",
+            "import { Input } from './input'; const Search = () => <input />; Input.Search = Search; export { Input };",
+        ),
+        (
+            "src/input.tsx",
+            "export function Input() { return <input />; }",
+        ),
     ];
-    assert_eq!(discover_files(&["src"], &files)?.symbols(), ["Input", "Input.Search"]);
+    assert_eq!(
+        discover_files(&["src"], &files)?.symbols(),
+        ["Input", "Input.Search"]
+    );
     Ok(())
 }
 

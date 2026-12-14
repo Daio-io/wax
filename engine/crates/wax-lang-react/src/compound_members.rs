@@ -276,10 +276,20 @@ struct OtherWrites<'a, 'index> {
 
 impl OtherWrites<'_, '_> {
     fn invalidate(&mut self, member: &MemberExpr) {
-        let Some(parent) = peel_expr(&member.obj).as_ident() else { return; };
+        let Some(parent) = peel_expr(&member.obj).as_ident() else {
+            return;
+        };
         let mut id = parent.to_id();
-        while let Some(target) = self.aliases.get(&id) { id = target.clone(); }
-        let Some(owner) = self.members.owner(&Ident { sym: id.0, span: parent.span, optional: false })
+        while let Some(target) = self.aliases.get(&id) {
+            id = target.clone();
+        }
+        let Some(owner) = self
+            .members
+            .owner(&Ident {
+                sym: id.0,
+                span: parent.span,
+                optional: false,
+            })
             .as_ident()
             .and_then(|parent| self.members.owner(parent))
         else {
