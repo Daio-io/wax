@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use swc_common::{GLOBALS, Globals, Mark, Span, Spanned};
+use swc_common::{GLOBALS, Globals, Mark, Span, Spanned, SyntaxContext};
 use swc_ecma_ast::{
     Callee, Decl, DefaultDecl, Expr, Function, Id, ImportSpecifier, MemberProp, Module, ModuleDecl,
     ModuleItem, Pat, Stmt, TsEntityName, TsFnOrConstructorType, TsFnParam, TsKeywordTypeKind,
@@ -21,6 +21,7 @@ use crate::component_detect::{
     expression_returns_jsx, function_returns_jsx, is_jsx_expression, is_pascal_case,
     module_export_name, simple_binding_ident,
 };
+use crate::component_scope::peel_expr;
 use crate::extract::is_path_like_import;
 use crate::files::is_declaration_file;
 use crate::public_exports::{PackageManifest, package_for_file, public_bindings};
@@ -99,6 +100,8 @@ pub(crate) struct ParsedReactSourceFile {
     pub package: Option<Rc<PackageManifest>>,
     /// Parsed module AST and source metadata (`parsed.file` is repo-relative).
     pub parsed: ParsedReactModule,
+    /// SWC resolver contexts for unresolved references and module-level bindings.
+    pub binding_contexts: (SyntaxContext, SyntaxContext),
 }
 
 /// Discovers likely public React design-system component symbols from source roots.
@@ -207,8 +210,12 @@ pub(crate) fn collect_and_parse_react_sources(
             }
         })? {
             ReactParseOutcome::Parsed(mut parsed) => {
-                resolve_react_bindings(&mut parsed.module);
-                parsed_files.push(ParsedReactSourceFile { package, parsed });
+                let binding_contexts = resolve_react_bindings(&mut parsed.module);
+                parsed_files.push(ParsedReactSourceFile {
+                    package,
+                    parsed,
+                    binding_contexts,
+                });
             }
             ReactParseOutcome::Failed(diagnostic) => {
                 damaged_paths.insert(relative_path, package);
@@ -235,10 +242,16 @@ pub(crate) fn collect_and_parse_react_sources(
     ))
 }
 
-pub(crate) fn resolve_react_bindings(module: &mut Module) {
+pub(crate) fn resolve_react_bindings(module: &mut Module) -> (SyntaxContext, SyntaxContext) {
     GLOBALS.set(&Globals::new(), || {
-        module.visit_mut_with(&mut resolver(Mark::new(), Mark::new(), true));
-    });
+        let unresolved = Mark::new();
+        let top_level = Mark::new();
+        module.visit_mut_with(&mut resolver(unresolved, top_level, true));
+        (
+            SyntaxContext::empty().apply_mark(unresolved),
+            SyntaxContext::empty().apply_mark(top_level),
+        )
+    })
 }
 
 fn insert_discovered_symbol(
@@ -502,6 +515,72 @@ impl<'a> ReactWrapperCallees<'a> {
         }
     }
 
+    pub(crate) fn static_member_annotation(
+        &self,
+        declarator: &'a VarDeclarator,
+        name: &str,
+    ) -> Option<&'a TsType> {
+        let Pat::Ident(binding) = &declarator.name else {
+            return None;
+        };
+        let annotation = binding
+            .type_ann
+            .as_ref()
+            .map(|ann| ann.type_ann.as_ref())
+            .or_else(|| match declarator.init.as_deref()?.unwrap_parens() {
+                Expr::TsAs(assertion) => Some(assertion.type_ann.as_ref()),
+                Expr::TsTypeAssertion(assertion) => Some(assertion.type_ann.as_ref()),
+                _ => None,
+            })?;
+        let mut pending = vec![annotation];
+        let mut visited = BTreeSet::new();
+        let mut result = None;
+        while let Some(ty) = pending.pop() {
+            let members = match ty {
+                TsType::TsParenthesizedType(paren) => {
+                    pending.push(&paren.type_ann);
+                    continue;
+                }
+                TsType::TsUnionOrIntersectionType(
+                    TsUnionOrIntersectionType::TsIntersectionType(intersection),
+                ) => {
+                    pending.extend(intersection.types.iter().map(Box::as_ref));
+                    continue;
+                }
+                TsType::TsTypeLit(literal) => &literal.members,
+                TsType::TsTypeRef(reference) => {
+                    let Some(ident) = reference.type_name.as_ident() else {
+                        continue;
+                    };
+                    if !visited.insert(ident.to_id()) {
+                        continue;
+                    }
+                    match self.types.get(&ident.to_id()) {
+                        Some(Decl::TsTypeAlias(alias)) => {
+                            pending.push(&alias.type_ann);
+                            continue;
+                        }
+                        Some(Decl::TsInterface(interface)) => &interface.body.body,
+                        _ => continue,
+                    }
+                }
+                _ => continue,
+            };
+            for property in members
+                .iter()
+                .filter_map(TsTypeElement::as_ts_property_signature)
+            {
+                if !property.computed && property.key.is_ident_ref_to(name) {
+                    if result.is_some() {
+                        return None;
+                    }
+                    result = Some(&property.type_ann.as_ref()?.type_ann);
+                }
+            }
+        }
+        result.map(Box::as_ref)
+    }
+
     pub(crate) fn add_imported_component(&mut self, id: Id) {
         self.imported_components.insert(id);
     }
@@ -514,12 +593,30 @@ impl<'a> ReactWrapperCallees<'a> {
         }
     }
 
-    fn component_type(&self, annotation: &'a TsType) -> Option<ComponentType<'a>> {
+    pub(crate) fn component_type(&self, annotation: &'a TsType) -> Option<ComponentType<'a>> {
+        self.component_type_with_visited(annotation, &mut BTreeSet::new())
+    }
+
+    fn component_type_with_visited(
+        &self,
+        annotation: &'a TsType,
+        visited: &mut BTreeSet<Id>,
+    ) -> Option<ComponentType<'a>> {
         let mut ty = annotation;
-        let mut visited = BTreeSet::new();
         let props = loop {
             match ty {
                 TsType::TsParenthesizedType(paren) => ty = &paren.type_ann,
+                TsType::TsUnionOrIntersectionType(
+                    TsUnionOrIntersectionType::TsIntersectionType(intersection),
+                ) => {
+                    break intersection
+                        .types
+                        .iter()
+                        .find_map(|part| {
+                            self.component_type_with_visited(part, &mut visited.clone())
+                        })?
+                        .props;
+                }
                 TsType::TsFnOrConstructorType(TsFnOrConstructorType::TsFnType(function)) => {
                     break self.callable_props(&function.params, &function.type_ann.type_ann)?;
                 }
@@ -671,6 +768,10 @@ impl<'a> ReactWrapperCallees<'a> {
         }
     }
 
+    pub(crate) fn binding_is_written(&self, id: &Id) -> bool {
+        self.locals.is_written(id)
+    }
+
     pub(crate) fn returns_component_element(&self, function: &Function) -> bool {
         function.body.as_ref().is_some_and(|block| {
             block_returns_element(block, &|call, _| self.is_render_hook(&call.callee))
@@ -694,6 +795,32 @@ impl<'a> ReactWrapperCallees<'a> {
                 || (self.matches(&call.callee, ImportPackage::ReactDom, "createPortal")
                     && is_jsx_expression(&first.expr, jsx_bindings))
         })
+    }
+
+    pub(crate) fn returned_factory_parameter(&self, id: &Id) -> Option<usize> {
+        let factory = self.locals.get(id)?;
+        let (block, returned) = factory.factory_return()?;
+        let mut expr = returned;
+        let mut used_at = returned.span().lo;
+        while let Expr::Ident(ident) = peel_expr(expr) {
+            let id = ident.to_id();
+            if self.locals.is_written(&id) {
+                return None;
+            }
+            if let Some(position) = factory.parameter_position(&id) {
+                return Some(position);
+            }
+            let block = block?;
+            let LocalValue::Constant(init) = self.locals.factory_binding(block, &id)? else {
+                return None;
+            };
+            if !block.span.contains(init.span()) || init.span().hi > used_at {
+                return None;
+            }
+            used_at = init.span().lo;
+            expr = init;
+        }
+        None
     }
 
     pub(crate) fn factory_component(&self, expr: &'a Expr) -> Option<LocalValue<'a>> {

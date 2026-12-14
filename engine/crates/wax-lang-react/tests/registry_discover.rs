@@ -3747,7 +3747,7 @@ fn excludes_type_evidence_from_unreachable_barrels() -> io::Result<()> {
 fn excludes_declared_values_without_a_runtime_binding() -> io::Result<()> {
     let files = [
         (
-            "src/index.ts",
+            "src/index.tsx",
             "export { Phantom, Overloaded } from './module';",
         ),
         (
@@ -4986,4 +4986,344 @@ fn nested_nameless_manifest_keeps_outer_package_ownership() {
     assert_eq!(result.components.len(), 1);
     assert_eq!(result.components[0].symbol, "Button");
     assert_eq!(result.components[0].package.as_deref(), Some("@acme/ui"));
+}
+
+#[test]
+fn discovers_static_members_under_the_public_parent_name() -> io::Result<()> {
+    let files = [
+        (
+            "src/index.ts",
+            "export { InternalInput as Input } from './input';",
+        ),
+        (
+            "src/input.tsx",
+            r#"
+import { Search } from './members';
+export function InternalInput() { return <input />; }
+InternalInput['Search'] = Search;
+InternalInput['Other.Nested'] = Search;
+InternalInput.Size = 12;
+function Private() { return <div />; }
+Private.Search = Search;
+"#,
+        ),
+        ("src/members.ts", "export { Search } from './search';"),
+        (
+            "src/search.tsx",
+            "export function Search() { return <input type='search' />; }",
+        ),
+    ];
+    assert_eq!(
+        discover_files(&["src"], &files)?.symbols(),
+        ["Input", "Input.Search"]
+    );
+    Ok(())
+}
+
+#[test]
+fn invalidates_compound_members_written_through_block_local_aliases() -> io::Result<()> {
+    let files = [(
+        "src/index.tsx",
+        "const Search = () => <input />; export function Input() { return <input />; } Input.Search = Search; { const Alias = Input; Alias.Search = 12; }",
+    )];
+    assert_eq!(discover_files(&["src"], &files)?.symbols(), ["Input"]);
+    Ok(())
+}
+
+#[test]
+fn invalidates_compound_members_after_untracked_member_writes() -> io::Result<()> {
+    let files = [(
+        "src/index.tsx",
+        "const Search = () => <input />; export function Input() { return <input />; } Input.Search = Search; function mutate() { Input.Search = 12; }",
+    )];
+    assert_eq!(discover_files(&["src"], &files)?.symbols(), ["Input"]);
+    Ok(())
+}
+
+#[test]
+fn discovers_compound_members_attached_in_a_reexporting_barrel() -> io::Result<()> {
+    let files = [
+        ("src/index.ts", "export * from './barrel';"),
+        (
+            "src/barrel.tsx",
+            "import { InternalInput as LocalInput } from './input'; const Search = () => <input />; LocalInput.Search = Search; export { LocalInput as Input };",
+        ),
+        (
+            "src/input.tsx",
+            "export function InternalInput() { return <input />; } InternalInput.Clear = () => <button />;",
+        ),
+    ];
+    assert_eq!(
+        discover_files(&["src"], &files)?.symbols(),
+        ["Input", "Input.Clear", "Input.Search"]
+    );
+    Ok(())
+}
+
+#[test]
+fn rejects_conflicting_compound_writes_along_a_reexport_chain() -> io::Result<()> {
+    let files = [
+        (
+            "src/index.tsx",
+            "import { Input } from './input'; Input.Conflict = () => <span />; delete Input.Removed; export { Input };",
+        ),
+        (
+            "src/input.tsx",
+            "export function Input() { return <input />; } Input.Conflict = () => <input />; Input.Removed = () => <input />; Input.Keep = () => <input />;",
+        ),
+    ];
+    assert_eq!(
+        discover_files(&["src"], &files)?.symbols(),
+        ["Input", "Input.Keep"]
+    );
+    Ok(())
+}
+
+#[test]
+fn enriches_renamed_compound_members_from_their_own_declaration() -> io::Result<()> {
+    let result = details_for_files(
+        &["src"],
+        &[
+            ("package.json", r#"{"name":"@acme/ui"}"#),
+            (
+                "src/index.ts",
+                "export { Compound as Input } from './compound';",
+            ),
+            (
+                "src/compound.tsx",
+                r#"
+import { Search as SearchImpl } from './search';
+import { InternalInput } from './input';
+type CompoundShape = typeof InternalInput & { Search: typeof SearchImpl };
+export const Compound = InternalInput as CompoundShape;
+Compound.Search = SearchImpl;
+"#,
+            ),
+            (
+                "src/input.tsx",
+                "export const InternalInput = () => <input />;",
+            ),
+            (
+                "src/search.tsx",
+                r#"
+/** Searches the catalog. */
+export function Search(props: { term: string }) {
+    return <input value={props.term} />;
+}
+"#,
+            ),
+        ],
+        serde_json::json!([{
+            "id": "catalog.search",
+            "symbol": "Input.Search",
+            "package": "@acme/ui",
+            "aliases": ["Legacy.Search"]
+        }]),
+    )?;
+    let entry = &result.document.components[0];
+    let details = entry.details.as_ref().unwrap();
+    let evidence = details.source_evidence.as_ref().unwrap();
+    assert_eq!(
+        (
+            entry.id.as_str(),
+            entry.package.as_deref(),
+            entry.aliases.as_slice(),
+            evidence.path.as_str(),
+            evidence.start_line,
+            details.documentation.as_deref()
+        ),
+        (
+            "catalog.search",
+            Some("@acme/ui"),
+            &["Legacy.Search".to_owned()][..],
+            "src/search.tsx",
+            Some(3),
+            Some("Searches the catalog.")
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn discovers_static_object_assign_members_with_runtime_or_type_evidence() -> io::Result<()> {
+    let files = [(
+        "src/index.tsx",
+        r#"
+import type { FC } from 'react';
+import { opaqueOption } from 'factory';
+const Option: FC<{ label: string }> = opaqueOption;
+const Main = () => <main />;
+const InternalSelect = () => <select />;
+export const Select = Object.assign(InternalSelect, { Option, Limit: 12 });
+export function AppShell() { return <section />; }
+Object.assign(AppShell, { Main });
+const localObject = { assign: (...args: unknown[]) => args };
+export function Layout() { return <div />; }
+{
+    const Object = localObject;
+    Object.assign(Layout, { Main });
+}
+"#,
+    )];
+    assert_eq!(
+        discover_files(&["src"], &files)?.symbols(),
+        [
+            "AppShell",
+            "AppShell.Main",
+            "Layout",
+            "Select",
+            "Select.Option"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn omits_members_when_static_writes_cannot_prove_their_value() -> io::Result<()> {
+    let files = [(
+        "src/index.tsx",
+        r#"
+const Search = () => <input />;
+const Other = () => <span />;
+let Reassigned = () => <div />;
+Reassigned = () => 7;
+export function Input() { return <div />; }
+const Alias = Input as typeof Input;
+Input.Search = Search;
+Alias.Search = Other;
+Input.Reassigned = Reassigned;
+Input.Valid = Search;
+Input.Nested = Search;
+if (condition) Input.Nested = Other;
+function shadow(Input: any) { Input.Valid = Other; }
+Input.Removed = Search;
+delete Input.Removed;
+export function Table() { return <table />; }
+Table.Column = Search;
+Table[key] = Other;
+export let Select = () => <select />;
+Select.Option = Search;
+Select = () => <select />;
+export function Layout() { return <main />; }
+Object.assign(Layout, { Main: Search, ...unknownMembers });
+"#,
+    )];
+    assert_eq!(
+        discover_files(&["src"], &files)?.symbols(),
+        ["Input", "Input.Valid", "Layout", "Select", "Table"]
+    );
+    Ok(())
+}
+
+#[test]
+fn uses_static_member_types_from_a_public_compound_assertion() -> io::Result<()> {
+    let result = details_for_files(
+        &["src"],
+        &[(
+            "src/index.tsx",
+            r#"
+import type { FC } from 'react';
+import { createOption } from 'other';
+type Props = { label: string };
+interface Slots { Option: FC<Props>; Count: number; Unwritten: FC<Props> }
+function InternalSelect() { return <select />; }
+export const Select = InternalSelect as typeof InternalSelect & Slots;
+Select.Option = createOption();
+Select.Count = 12;
+"#,
+        )],
+        serde_json::json!([
+            {"id": "select.option", "symbol": "Select.Option"},
+            {"id": "select.count", "symbol": "Select.Count"},
+            {"id": "select.unwritten", "symbol": "Select.Unwritten"}
+        ]),
+    )?;
+    let mut details = result
+        .document
+        .components
+        .iter()
+        .map(|entry| entry.details.as_ref().unwrap());
+    let option = details.next().unwrap();
+    assert_eq!(option.source_evidence.as_ref().unwrap().start_line, Some(8));
+    assert_eq!(
+        option.signature.as_ref().unwrap().parameters[0].name,
+        "label"
+    );
+    assert!(details.all(|detail| detail.status == RegistryExtractionStatus::Unavailable));
+    Ok(())
+}
+
+#[test]
+fn discovers_compound_members_returned_by_a_local_imported_factory() -> io::Result<()> {
+    let files = [
+        ("src/index.ts", "export { AppShell } from './shell';"),
+        (
+            "src/shell.tsx",
+            r#"
+import { factory } from './core';
+import { Main } from './main';
+export const AppShell = factory(() => <section />);
+AppShell.Main = Main;
+"#,
+        ),
+        (
+            "src/main.tsx",
+            r#"
+import { factory } from './core';
+export const Main = factory(() => <main />);
+"#,
+        ),
+        ("src/core/index.ts", "export * from './factory';"),
+        (
+            "src/core/factory.tsx",
+            r#"
+export function factory(render: unknown) {
+    const Component = render as any;
+    Component.extend = () => {};
+    return Component as unknown;
+}
+"#,
+        ),
+    ];
+    assert_eq!(
+        discover_files(&["src"], &files)?.symbols(),
+        ["AppShell", "AppShell.Main"]
+    );
+    Ok(())
+}
+
+#[test]
+fn discovers_typed_compound_wrappers_and_null_rendering_members() -> io::Result<()> {
+    let files = [
+        (
+            "src/index.ts",
+            "export { default as Table } from './table';",
+        ),
+        (
+            "src/table.tsx",
+            r#"
+import * as React from 'react';
+import { Column } from './column';
+const InternalTable = () => <table />;
+type TableComponent = () => React.ReactElement;
+const Table = React.forwardRef(InternalTable) as unknown as TableComponent & {
+    Column: typeof Column;
+    Helper: typeof helper;
+};
+const helper = () => null;
+Table.Column = Column;
+Table.Helper = helper;
+export default Table;
+"#,
+        ),
+        (
+            "src/column.ts",
+            "export const Column = (_: { title: string }) => null;",
+        ),
+    ];
+    assert_eq!(
+        discover_files(&["src"], &files)?.symbols(),
+        ["Table", "Table.Column"]
+    );
+    Ok(())
 }

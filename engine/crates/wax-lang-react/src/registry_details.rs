@@ -21,6 +21,7 @@ use wax_lang_api::{
 };
 
 use crate::component_detect::{LocalValue, module_export_name, simple_binding_ident};
+use crate::component_scope::peel_expr;
 use crate::discover::{
     ComponentType, DamagedReactSources, ParsedReactSourceFile, ReactDiscoverError,
     ReactWrapperCallees, collect_and_parse_react_sources, collect_discovery_css_files,
@@ -135,6 +136,7 @@ pub fn discover_registry_details(
     );
     let bindings = &exports.bindings;
     let mut wanted = BTreeMap::<_, BTreeSet<_>>::new();
+    let mut initializers = BTreeMap::<_, BTreeMap<_, _>>::new();
     for binding in bindings
         .iter()
         .filter(|binding| binding.component_symbol.is_some())
@@ -143,6 +145,12 @@ pub fn discover_registry_details(
             .entry(binding.declaration_path)
             .or_default()
             .insert(binding.declaration_name.as_str());
+        if let Some(expr) = binding.initializer {
+            initializers
+                .entry(binding.declaration_path)
+                .or_default()
+                .insert(binding.declaration_name.as_str(), expr);
+        }
         if let Some((path, name)) = &binding.type_declaration {
             wanted.entry(path).or_default().insert(name.as_str());
         }
@@ -172,6 +180,7 @@ pub fn discover_registry_details(
                     by_name: component_declarations(
                         &file.parsed,
                         wanted.get(path),
+                        initializers.get(path),
                         &imports,
                         &enum_values,
                         &sources.callees(file),
@@ -239,6 +248,7 @@ impl<'a> From<ComponentType<'a>> for ComponentImpl<'a> {
 fn component_declarations(
     parsed: &ParsedReactModule,
     public_names: Option<&BTreeSet<&str>>,
+    initializers: Option<&BTreeMap<&str, (&Expr, Option<ComponentType<'_>>)>>,
     imports: &ImportPackages,
     enum_values: &EnumValues,
     wrapper_callees: &ReactWrapperCallees<'_>,
@@ -452,6 +462,13 @@ fn component_declarations(
                 }
             }
             _ => {}
+        }
+    }
+    for (&name, &(expr, annotation)) in initializers.into_iter().flatten() {
+        if let Some(implementation) = annotation.map(ComponentImpl::from).or_else(|| {
+            component_impl_from_expr(peel_expr(expr), expr.span(), &locals, wrapper_callees)
+        }) {
+            record(name.to_owned(), None, expr.span(), implementation);
         }
     }
     declarations

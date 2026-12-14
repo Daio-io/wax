@@ -402,7 +402,7 @@ fn run_legacy_registry_fallback(
     let legacy_request = DiscoverRequest {
         request_type: DiscoverRequestType::Discover,
         api_version: request.api_version,
-        language_id: request.language_id,
+        language_id: request.language_id.clone(),
         repo_root: request.repo_root,
         roots: request.roots,
     };
@@ -437,7 +437,7 @@ fn normalize_legacy_registry(
             continue;
         }
 
-        let id = format!("ds.{}", kebab_case_symbol(&candidate.symbol));
+        let id = generated_component_id(&candidate.symbol);
         if let Some(first_symbol) = seen_ids.insert(id.clone(), candidate.symbol.clone()) {
             return Err(DiscoverError::IdCollision {
                 id,
@@ -469,7 +469,7 @@ fn replacement_seed(
     let mut matched_existing = BTreeSet::new();
 
     for candidate in normalized_symbol_components(discovered) {
-        let generated_id = format!("ds.{}", kebab_case_symbol(&candidate.symbol));
+        let generated_id = generated_component_id(&candidate.symbol);
         let id_match = existing
             .iter()
             .position(|component| component.id == generated_id);
@@ -544,6 +544,10 @@ fn normalized_symbol_components(
         })
         .into_values()
         .collect()
+}
+
+fn generated_component_id(symbol: &str) -> String {
+    format!("ds.{}", kebab_case_symbol(symbol))
 }
 
 fn kebab_case_symbol(symbol: &str) -> String {
