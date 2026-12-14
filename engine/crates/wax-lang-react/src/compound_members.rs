@@ -103,6 +103,7 @@ impl<'a> CompoundMembers<'a> {
             file.parsed.module.visit_with(&mut OtherWrites {
                 members: &mut members,
                 accepted,
+                aliases: BTreeMap::new(),
             });
         }
         members
@@ -270,11 +271,15 @@ fn string_key(expr: &Expr) -> Option<&str> {
 struct OtherWrites<'a, 'index> {
     members: &'index mut CompoundMembers<'a>,
     accepted: BTreeSet<Span>,
+    aliases: BTreeMap<Id, Id>,
 }
 
 impl OtherWrites<'_, '_> {
     fn invalidate(&mut self, member: &MemberExpr) {
-        let Some(owner) = peel_expr(&member.obj)
+        let Some(parent) = peel_expr(&member.obj).as_ident() else { return; };
+        let mut id = parent.to_id();
+        while let Some(target) = self.aliases.get(&id) { id = target.clone(); }
+        let Some(owner) = self.members.owner(&Ident { sym: id.0, span: parent.span, optional: false })
             .as_ident()
             .and_then(|parent| self.members.owner(parent))
         else {

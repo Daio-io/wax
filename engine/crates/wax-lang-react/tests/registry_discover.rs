@@ -5021,6 +5021,26 @@ Private.Search = Search;
 }
 
 #[test]
+fn invalidates_compound_members_written_through_block_local_aliases() -> io::Result<()> {
+    let files = [(
+        "src/index.tsx",
+        "const Search = () => <input />; export function Input() { return <input />; } Input.Search = Search; { const Alias = Input; Alias.Search = 12; }",
+    )];
+    assert_eq!(discover_files(&["src"], &files)?.symbols(), ["Input"]);
+    Ok(())
+}
+
+#[test]
+fn discovers_compound_members_attached_in_a_reexporting_barrel() -> io::Result<()> {
+    let files = [
+        ("src/index.ts", "import { Input } from './input'; const Search = () => <input />; Input.Search = Search; export { Input };"),
+        ("src/input.tsx", "export function Input() { return <input />; }"),
+    ];
+    assert_eq!(discover_files(&["src"], &files)?.symbols(), ["Input", "Input.Search"]);
+    Ok(())
+}
+
+#[test]
 fn enriches_renamed_compound_members_from_their_own_declaration() -> io::Result<()> {
     let result = details_for_files(
         &["src"],
