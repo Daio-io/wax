@@ -451,7 +451,9 @@ export function Screen() {
             ("dark", "blueDark.blue9", 13, Some(22)),
             ("legacy", "theme[color]", 14, Some(19)),
             ("other-blue", "blue.blue9", 15, Some(6)),
-        ]
+        ],
+        "usage sites: {:#?}",
+        facts.usage_sites
     );
 }
 
@@ -1011,18 +1013,62 @@ fn scan_resolves_root_and_subpath_imports_for_either_registry_package_form() {
             )
         })
         .collect();
-    use wax_contract::MatchStatus::{Resolved, Unresolved};
+    use wax_contract::MatchStatus::{Candidate, Resolved, Unresolved};
     assert_eq!(
         observed,
         [
-            ("RootBadge", Resolved, Some("Badge")),
+            ("RootBadge", Unresolved, None),
             ("SubpathBadge", Resolved, Some("Badge")),
             ("RootButton", Resolved, Some("Button")),
             ("SubpathButton", Resolved, Some("Button")),
             ("Panel", Resolved, Some("@acme/ui/panel#Panel")),
-            ("RootPanel", Unresolved, None),
+            ("RootPanel", Candidate, Some("@acme/ui/button#Panel")),
             ("SiblingBadge", Unresolved, None),
             ("OtherBadge", Unresolved, None),
         ]
     );
+}
+
+#[test]
+fn subpath_resolution_evidence_keeps_the_observed_import_specifier() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/package-subpaths");
+    let mut request = scan_request(&root, "package-subpaths-evidence");
+    request.config.remove("packages");
+    let facts = ReactLanguage::new().scan(&request).unwrap();
+    let site = facts
+        .usage_sites
+        .iter()
+        .find(|site| site.symbol == "SubpathBadge")
+        .unwrap();
+    assert_eq!(
+        site.resolution_evidence.package.as_deref(),
+        Some("@acme/ui/badge")
+    );
+}
+
+#[test]
+fn configured_package_scan_keeps_ambiguous_and_unexported_names_unresolved() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/package-subpaths");
+    let request = scan_request(&root, "package-subpaths");
+    let facts = ReactLanguage::new().scan(&request).unwrap();
+    let site = |symbol: &str| {
+        facts
+            .usage_sites
+            .iter()
+            .find(|site| site.symbol == symbol)
+            .unwrap()
+    };
+    use wax_contract::{
+        MatchStatus::{Candidate, Resolved, Unresolved},
+        ResolutionEvidenceKind,
+    };
+
+    assert_eq!(site("RootPanel").match_status, Candidate);
+    assert_eq!(
+        site("RootPanel").resolution_evidence.kind,
+        ResolutionEvidenceKind::RegistryImportAmbiguous
+    );
+    assert_eq!(site("RootButton").match_status, Resolved);
+    assert_eq!(site("RootBadge").match_status, Unresolved);
+    assert_eq!(site("SubpathBadge").match_status, Resolved);
 }

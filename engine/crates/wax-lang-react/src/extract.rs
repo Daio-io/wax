@@ -1343,7 +1343,63 @@ fn classify_jsx_usage(
         Some(specifier) if registry.default_imports.contains_key(specifier) => {
             registry.components.resolve(name, import_package.as_deref())
         }
-        Some(specifier) => registry.components.resolve_npm(name, specifier),
+        Some(specifier) => {
+            let matched = registry.components.resolve_npm(name, specifier);
+            let root = wax_lang_api::npm_import_package_root(specifier);
+            if specifier == root {
+                let subpath_targets: Vec<_> = registry
+                    .components
+                    .components()
+                    .iter()
+                    .filter(|component| {
+                        component.symbol == name
+                            && component.registry_symbol.contains('#')
+                            && component.registry_symbol.split_once('#').is_some_and(
+                                |(package, _)| {
+                                    package != root
+                                        && wax_lang_api::npm_import_package_root(package) == root
+                                },
+                            )
+                    })
+                    .collect();
+                if !subpath_targets.is_empty() {
+                    let resolved_export = if subpath_targets.len() == 1 {
+                        import
+                            .and_then(|binding| {
+                                module_graph.resolve_import(&parsed.file, &binding.local_name)
+                            })
+                            .filter(|resolved| resolved.symbol == name)
+                            .and_then(|resolved| {
+                                subpath_targets
+                                    .iter()
+                                    .find(|component| {
+                                        component.registry_symbol.ends_with(&format!("#{name}"))
+                                    })
+                                    .filter(|_| {
+                                        module_graph.owning_package(&resolved.module)
+                                            == Some(root.as_str())
+                                    })
+                                    .map(|component| {
+                                        (RegistryImportMatch::Resolved, Some(*component))
+                                    })
+                            })
+                    } else {
+                        None
+                    };
+                    if let Some(resolved_export) = resolved_export {
+                        return Some(resolved_export);
+                    }
+                    if subpath_targets.len() > 1 {
+                        return Some((
+                            RegistryImportMatch::Candidate,
+                            subpath_targets.first().copied(),
+                        ));
+                    }
+                    return Some((RegistryImportMatch::Mismatch, None));
+                }
+            }
+            matched
+        }
         None => registry.components.resolve(name, import_package.as_deref()),
     });
     let registry_match = registry_match.map(|(match_kind, target)| {
@@ -1356,12 +1412,26 @@ fn classify_jsx_usage(
     let import_ambiguous = registry_match.is_some_and(|(matched, _)| {
         matched == RegistryImportMatch::Candidate && bare_npm_specifier.is_some()
     });
-    let target = registry_match.and_then(|(_, target)| target);
+    let target = registry_match.and_then(|(_, target)| target).or_else(|| {
+        registry_match
+            .is_some_and(|(kind, _)| kind == RegistryImportMatch::Candidate)
+            .then(|| {
+                name.as_deref()
+                    .and_then(|name| registry.components.resolve(name, None))
+            })
+            .flatten()
+            .and_then(|(_, target)| target)
+    });
     let classification = classify_registry_usage(
         registry_match.map(|(classification, _)| classification),
         import_ambiguous,
         || unresolved_origin(module_graph, parsed, &candidate.binding_name),
     );
+    let registry_symbol = if classification.match_status == MatchStatus::Unresolved {
+        None
+    } else {
+        target.map(|component| component.registry_symbol.clone())
+    };
     let qualified_symbol = import_package.as_deref().and_then(|package| {
         let observed = observed_path
             .as_deref()
@@ -1375,7 +1445,7 @@ fn classify_jsx_usage(
         Some(format!("{package}#{observed}"))
     });
     Some(ClassifiedJsxUsage {
-        registry_symbol: target.map(|component| component.registry_symbol.clone()),
+        registry_symbol,
         match_status: classification.match_status,
         qualified_symbol,
         callee_origin: classification.callee_origin,

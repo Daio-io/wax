@@ -46,10 +46,10 @@ Set `package` to the npm package name or to a specific subpath such as
 `package.json` exports the component directly or through a re-export.
 
 Scan prefers the exact import specifier when multiple registry entries share
-a symbol. A subpath import can also match an entry for the package root, and
-a root import can match a unique subpath entry for that symbol. If multiple
-subpath entries share the symbol, the root import needs its own registry entry
-to resolve.
+a symbol. A subpath import can also match an entry for the package root. A
+root import can match a registered subpath only when configured package
+exports resolve that symbol through the module graph. Ambiguous root imports
+are candidates; unverified exports remain unresolved.
 
 ### React default imports
 

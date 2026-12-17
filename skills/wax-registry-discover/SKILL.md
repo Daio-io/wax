@@ -148,10 +148,10 @@ Use configless discovery: **always pass `--root`** and do not assume configured 
    | Language | `package` inference |
    |----------|---------------------|
    | `compose` | Kotlin `package` declaration in the source file |
-   | `react` | `package.json` `name` above the discovery root |
+   | `react` | `package.json` `name` above the discovery root, including an export subpath when the component is exposed through one |
    | `swift` | Module name from `Sources/<Module>/` |
 
-   When `package` is present, parser-backed scans count only imports from that package as resolved design-system usage.
+   When `package` is present, parser-backed scans use the declared package specifier as import evidence. React checks configured in-repo exports through the module graph; external npm exports without an available module graph resolve only through exact registry entries or a root registry entry used from a subpath.
 
 5. After deterministic discovery, perform a best-effort component alias/tag enrichment pass. Review each newly added component and each existing component missing useful aliases or tags; when the user asks for a full audit, review every component. Suggestions are optional:
 

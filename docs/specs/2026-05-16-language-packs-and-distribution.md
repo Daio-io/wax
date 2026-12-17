@@ -639,7 +639,7 @@ All resolver paths must be repo-relative; absolute paths and parent-directory es
 
 - Resolved design-system usage is **import-aware** and **registry-backed**. A JSX tag counts as resolved registry usage only when the module graph shows the binding was imported or one-hop re-exported from a source that exports a registry symbol or alias.
 - Bare PascalCase JSX names do **not** produce resolved usage. For example, `<Button />` counts only when `Button` resolves through the import graph to a registry component—not when a local app component shares the same name.
-- When registry components declare `package`, React compares npm import roots from named and namespace imports against the registry package to emit `resolved` or `candidate` usage sites; non-matching imports are omitted.
+- When registry components declare `package`, React matches exact npm specifiers and accepts a root registry entry for its subpath imports. A root import can match registered subpaths only when configured package exports resolve that symbol through the module graph; ambiguous roots are candidates, and unverified exports remain unresolved. Non-matching imports are omitted.
 - The legacy per-component `targets` field is not used. Each language uses its own registry file.
 - Diagnostics for unresolved imports or JSX names are scoped to **design-system-relevant candidates**: imports from configured `packages`, configured package entrypoints, or JSX names matching registry symbols or aliases that cannot be resolved. Ordinary local and third-party JSX components do not produce unresolved diagnostics and do not affect resolved counts.
 
