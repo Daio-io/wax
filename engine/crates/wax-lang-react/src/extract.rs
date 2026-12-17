@@ -1329,7 +1329,7 @@ fn classify_jsx_usage(
     {
         return None;
     }
-    let npm_specifier = import
+    let bare_npm_specifier = import
         .map(|binding| binding.source_specifier.as_str())
         .filter(|specifier| {
             !module_graph.is_path_alias(specifier)
@@ -1339,14 +1339,17 @@ fn classify_jsx_usage(
                         || wax_contract::react_default_import_package(specifier) == Some(package)
                 })
         });
-    let registry_match = name.as_deref().and_then(|name| match npm_specifier {
+    let registry_match = name.as_deref().and_then(|name| match bare_npm_specifier {
         Some(specifier) => registry.components.resolve_npm(name, specifier),
         None => registry.components.resolve(name, import_package.as_deref()),
+    });
+    let import_ambiguous = registry_match.is_some_and(|(matched, _)| {
+        matched == RegistryImportMatch::Candidate && bare_npm_specifier.is_some()
     });
     let target = registry_match.and_then(|(_, target)| target);
     let classification = classify_registry_usage(
         registry_match.map(|(classification, _)| classification),
-        false,
+        import_ambiguous,
         || unresolved_origin(module_graph, parsed, &candidate.binding_name),
     );
     let qualified_symbol = import_package.as_deref().and_then(|package| {
@@ -1368,7 +1371,7 @@ fn classify_jsx_usage(
         callee_origin: classification.callee_origin,
         resolution_evidence: ResolutionEvidence {
             kind: classification.evidence_kind,
-            package: import_package,
+            package: bare_npm_specifier.map(str::to_owned).or(import_package),
         },
     })
 }
