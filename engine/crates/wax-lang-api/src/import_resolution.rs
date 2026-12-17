@@ -242,7 +242,10 @@ impl RegistryComponentIndex {
                 if subpaths.next().is_some() {
                     return Some((RegistryImportMatch::Candidate, None));
                 }
-                return Some((RegistryImportMatch::Resolved, Some(&self.components[target.component])));
+                return Some((
+                    RegistryImportMatch::Resolved,
+                    Some(&self.components[target.component]),
+                ));
             }
         }
         let targets = self.names.get(name)?;
