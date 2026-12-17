@@ -209,12 +209,78 @@ impl RegistryComponentIndex {
             Some(&self.components[target.component]),
         ))
     }
+
+    /// Resolves a named npm import, preferring an exact registry specifier.
+    ///
+    /// A root entry can match imports from its subpaths. Subpath entries are
+    /// matched only by their exact import specifier; root-export validation is
+    /// the responsibility of callers with a module graph.
+    #[must_use]
+    pub fn resolve_npm(
+        &self,
+        name: &str,
+        specifier: &str,
+    ) -> Option<(RegistryImportMatch, Option<&DesignSystemComponent>)> {
+        let exact = self.resolve(name, Some(specifier))?;
+        if exact.0 != RegistryImportMatch::Mismatch {
+            return Some(exact);
+        }
+        let root = npm_import_package_root(specifier);
+        let root_targets: Vec<_> = self
+            .names
+            .get(name)
+            .into_iter()
+            .flatten()
+            .filter(|target| {
+                target.package.as_deref().is_some_and(|package| {
+                    package != root && npm_import_package_root(package) == root
+                })
+            })
+            .collect();
+        if specifier == root && root_targets.len() > 1 {
+            return Some((
+                RegistryImportMatch::Candidate,
+                root_targets
+                    .first()
+                    .map(|target| &self.components[target.component]),
+            ));
+        }
+        if specifier != root
+            && self.names.get(name).is_some_and(|targets| {
+                targets
+                    .iter()
+                    .any(|target| target.package.as_deref() == Some(root.as_str()))
+            })
+        {
+            return self.resolve(name, Some(&root));
+        }
+        let targets = self.names.get(name)?;
+        let matching: Vec<_> = targets
+            .iter()
+            .filter(|target| {
+                target
+                    .package
+                    .as_deref()
+                    .is_some_and(|package| package == specifier)
+            })
+            .collect();
+        if matching.len() > 1 {
+            return Some((RegistryImportMatch::Candidate, None));
+        }
+        let Some(target) = matching.first() else {
+            return Some(exact);
+        };
+        Some((
+            RegistryImportMatch::Resolved,
+            Some(&self.components[target.component]),
+        ))
+    }
 }
 
 /// Classifies a registry-backed usage site against the package implied by its import.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegistryImportMatch {
-    /// The import package exactly matches the registry package.
+    /// The import identifies the registry package.
     Resolved,
     /// The registry package is present, but import evidence is missing or ambiguous.
     Candidate,
@@ -425,5 +491,59 @@ mod tests {
             "@acme/design-system"
         );
         assert_eq!(npm_import_package_root("lodash/debounce"), "lodash");
+    }
+
+    #[test]
+    fn npm_registry_resolution_matches_package_subpaths_conservatively() {
+        let index = |entries: &[Value]| RegistryComponentIndex::from_components(entries).unwrap();
+        let single_subpath = index(&[
+            serde_json::json!({"symbol":"Button","package":"@acme/ui/button"}),
+            serde_json::json!({"symbol":"Button","package":"@other/ui/button"}),
+        ]);
+        assert_eq!(
+            single_subpath
+                .resolve_npm("Button", "@acme/ui/button")
+                .unwrap()
+                .0,
+            RegistryImportMatch::Resolved
+        );
+        assert_eq!(
+            single_subpath.resolve_npm("Button", "@acme/ui").unwrap().0,
+            RegistryImportMatch::Mismatch
+        );
+
+        let root_entry = index(&[serde_json::json!({"symbol":"Badge","package":"@acme/ui"})]);
+        assert_eq!(
+            root_entry.resolve_npm("Badge", "@acme/ui/badge").unwrap().0,
+            RegistryImportMatch::Resolved
+        );
+        assert_eq!(
+            root_entry
+                .resolve_npm("Badge", "@other/ui/badge")
+                .unwrap()
+                .0,
+            RegistryImportMatch::Mismatch
+        );
+
+        let ambiguous = index(&[
+            serde_json::json!({"symbol":"Panel","package":"@acme/ui/panel"}),
+            serde_json::json!({"symbol":"Panel","package":"@acme/ui/card"}),
+        ]);
+        assert_eq!(
+            ambiguous.resolve_npm("Panel", "@acme/ui").unwrap().0,
+            RegistryImportMatch::Candidate
+        );
+
+        let wrong_subpath =
+            index(&[serde_json::json!({"symbol":"Badge","package":"@acme/ui/button"})]);
+        assert_eq!(
+            wrong_subpath.resolve_npm("Badge", "@acme/ui").unwrap().0,
+            RegistryImportMatch::Mismatch
+        );
+        let sibling = index(&[serde_json::json!({"symbol":"Badge","package":"@acme/ui"})]);
+        assert_eq!(
+            sibling.resolve_npm("Badge", "@acme/ui/button").unwrap().0,
+            RegistryImportMatch::Resolved
+        );
     }
 }

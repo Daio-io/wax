@@ -5327,3 +5327,74 @@ export default Table;
     );
     Ok(())
 }
+
+#[test]
+fn rediscovery_matches_components_at_their_exported_package_subpaths() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/package-subpaths");
+    let mut registry: RegistryDocument = serde_json::from_str(
+        &fs::read_to_string(root.join("design-system/registry.json")).unwrap(),
+    )
+    .unwrap();
+    registry
+        .components
+        .iter_mut()
+        .find(|component| component.id == "ui.button")
+        .unwrap()
+        .package = Some("@acme/ui/button".to_owned());
+
+    let result = discover_registry_details(&DiscoverRegistryRequest {
+        api_version: WIRE_API_VERSION,
+        language_id: "react".try_into().unwrap(),
+        repo_root: root.display().to_string(),
+        roots: vec!["design-system/src".to_owned()],
+        registry,
+    })
+    .unwrap();
+
+    let observed: Vec<_> = result
+        .document
+        .components
+        .iter()
+        .map(|component| {
+            let details = component.details.as_ref().unwrap();
+            (
+                component.id.as_str(),
+                component.package.as_deref().unwrap(),
+                details.status,
+                details
+                    .source_evidence
+                    .as_ref()
+                    .map(|evidence| evidence.path.as_str()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        observed,
+        [
+            (
+                "ui.badge",
+                "@acme/ui/badge",
+                RegistryExtractionStatus::Complete,
+                Some("design-system/src/badge.tsx"),
+            ),
+            (
+                "ui.button",
+                "@acme/ui/button",
+                RegistryExtractionStatus::Complete,
+                Some("design-system/src/button.tsx"),
+            ),
+            (
+                "ui.panel",
+                "@acme/ui/panel",
+                RegistryExtractionStatus::Complete,
+                Some("design-system/src/panel.tsx"),
+            ),
+            (
+                "wrong.panel",
+                "@acme/ui/button",
+                RegistryExtractionStatus::Unavailable,
+                None,
+            ),
+        ]
+    );
+}

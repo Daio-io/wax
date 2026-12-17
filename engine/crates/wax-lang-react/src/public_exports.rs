@@ -512,6 +512,7 @@ impl<'a> ModuleExports<'a> {
 
 pub(crate) struct PublicExports<'a> {
     pub bindings: Vec<PublicBinding<'a>>,
+    pub subpath_bindings: BTreeMap<String, Vec<PublicBinding<'a>>>,
     pub default_subpaths: BTreeMap<String, DefaultSubpathOwner<'a>>,
     damaged_prefixes: BTreeSet<(Option<&'a str>, String)>,
 }
@@ -696,24 +697,37 @@ pub(crate) fn public_bindings<'a>(
         }
     }
     let bindings = traversal.expand_component_members(&type_declarations);
-    let default_subpaths =
-        default_subpaths(&entries, &sources, &runtime_files, &modules, &bindings);
+    let (subpath_bindings, default_subpaths) = public_subpaths(
+        &entries,
+        &sources,
+        &runtime_files,
+        &modules,
+        &bindings,
+        &type_declarations,
+    );
     diagnostics.extend(traversal.diagnostics.into_values());
     PublicExports {
         bindings,
+        subpath_bindings,
         default_subpaths,
         damaged_prefixes: traversal.damaged_prefixes,
     }
 }
 
-fn default_subpaths<'a>(
+type SubpathBindings<'a> = BTreeMap<String, Vec<PublicBinding<'a>>>;
+type DefaultSubpaths<'a> = BTreeMap<String, DefaultSubpathOwner<'a>>;
+type TypeDeclarations<'a, 'graph> = BTreeMap<(&'a Path, &'graph str), (&'a Path, &'graph str)>;
+
+fn public_subpaths<'a>(
     entries: &BTreeMap<&'a Path, (Option<&'a str>, bool)>,
     sources: &DiscoverySources<'a>,
     files: &BTreeSet<PathBuf>,
     modules: &BTreeMap<&'a Path, ModuleExports<'a>>,
     bindings: &[PublicBinding<'a>],
-) -> BTreeMap<String, DefaultSubpathOwner<'a>> {
-    let mut routes = BTreeMap::new();
+    types: &TypeDeclarations<'a, '_>,
+) -> (SubpathBindings<'a>, DefaultSubpaths<'a>) {
+    let mut subpath_bindings = BTreeMap::new();
+    let mut default_subpaths = BTreeMap::new();
     let mut publishers = BTreeMap::new();
     for package in sources
         .by_path
@@ -722,34 +736,26 @@ fn default_subpaths<'a>(
     {
         let owner = publishers
             .entry(package.name.as_str())
-            .or_insert(Some(&package.directory));
-        if *owner != Some(&package.directory) {
+            .or_insert(Some(package));
+        if owner.is_some_and(|owner| owner.directory != package.directory) {
             *owner = None;
         }
     }
     let mut traversal = ExportTraversal::new(modules);
     traversal.same_package_only = true;
-    for (&entry, &(_, authoritative)) in entries {
-        let Some(package) = sources
-            .by_path
-            .get(entry)
-            .and_then(|file| file.package.as_deref())
-        else {
-            continue;
-        };
+    for package in publishers.into_values().flatten() {
         let Some(exports) = package.json.get("exports").and_then(Value::as_object) else {
             continue;
         };
-        if !authoritative
-            || publishers.get(package.name.as_str()) != Some(&Some(&package.directory))
-            || root_export(package)
-                .and_then(|target| entry_target(target, &package.directory, files))
-                .as_deref()
-                != Some(entry)
+        if let Some(entry) = root_export(package)
+            .and_then(|target| entry_target(target, &package.directory, files))
+            .and_then(|entry| entries.get_key_value(entry.as_path()))
+            .filter(|&(_, &(_, authoritative))| authoritative)
+            .map(|(&path, _)| path)
+            .filter(|path| modules.contains_key(path))
         {
-            continue;
+            traversal.expand_namespace(entry, "", Some(&package.name));
         }
-        traversal.expand_namespace(entry, "", Some(&package.name));
         let root_bindings = std::mem::take(&mut traversal.bindings);
         let mut keys = BTreeSet::new();
         let mut patterns = Vec::new();
@@ -802,19 +808,45 @@ fn default_subpaths<'a>(
             if capture.is_some() && !targets.iter().any(|target| target.contains('*')) {
                 continue;
             }
-            let mut origins = targets.into_iter().map(|target| {
-                let target = match capture {
-                    Some(capture) if target.matches('*').count() == 1 => {
-                        target.replace('*', capture)
-                    }
-                    _ if !target.contains('*') => target.to_owned(),
-                    _ => return None,
-                };
-                let path = resolve_discovery_path(&package.directory.join(target), files)?;
-                let (&path, record) = modules.get_key_value(path.as_path())?;
-                if record.package_directory != Some(&package.directory) {
-                    return None;
+            let paths: Option<BTreeSet<_>> = targets
+                .into_iter()
+                .map(|target| {
+                    let target = match capture {
+                        Some(capture) if target.matches('*').count() == 1 => {
+                            target.replace('*', capture)
+                        }
+                        _ if !target.contains('*') => target.to_owned(),
+                        _ => return None,
+                    };
+                    let path = resolve_discovery_path(&package.directory.join(target), files)?;
+                    let (&path, record) = modules.get_key_value(path.as_path())?;
+                    (record.package_directory == Some(&package.directory)).then_some(path)
+                })
+                .collect();
+            let Some(paths) = paths else {
+                continue;
+            };
+            let mut common: Option<Vec<PublicBinding<'_>>> = None;
+            for &path in &paths {
+                traversal.expand_namespace(path, "", Some(&package.name));
+                let observed = traversal.expand_component_members(types);
+                if let Some(common) = &mut common {
+                    common.retain(|binding| {
+                        observed.iter().any(|other| {
+                            binding.component_symbol == other.component_symbol
+                                && binding.declaration_path == other.declaration_path
+                                && binding.declaration_name == other.declaration_name
+                        })
+                    });
+                } else {
+                    common = Some(observed);
                 }
+            }
+            if let Some(common) = common {
+                subpath_bindings.insert(specifier.clone(), common);
+            }
+
+            let mut origins = paths.into_iter().map(|path| {
                 traversal.blocked = false;
                 let origin = traversal
                     .resolve_export(path, "default", &mut BTreeSet::new())
@@ -847,7 +879,7 @@ fn default_subpaths<'a>(
             if let Some(symbol) = canonical.next()
                 && canonical.all(|other| other == symbol)
             {
-                routes.insert(
+                default_subpaths.insert(
                     specifier,
                     DefaultSubpathOwner {
                         package: package.name.as_str(),
@@ -857,7 +889,7 @@ fn default_subpaths<'a>(
             }
         }
     }
-    routes
+    (subpath_bindings, default_subpaths)
 }
 
 fn package_subpath(target: &str) -> Option<&str> {

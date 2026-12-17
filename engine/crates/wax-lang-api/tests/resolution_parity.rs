@@ -428,6 +428,31 @@ struct Screen: View {
 }
 
 #[test]
+fn npm_subpath_resolution_reports_ambiguity_with_registry_evidence() {
+    use serde_json::json;
+    use wax_lang_api::{RegistryComponentIndex, RegistryImportMatch, classify_registry_usage};
+
+    let index = RegistryComponentIndex::from_components(&[
+        json!({"symbol":"Panel","package":"@acme/ui/panel"}),
+        json!({"symbol":"Panel","package":"@acme/ui/card"}),
+    ])
+    .unwrap();
+    assert_eq!(
+        index.resolve_npm("Panel", "@acme/ui").unwrap().0,
+        RegistryImportMatch::Candidate
+    );
+    let result = classify_registry_usage(Some(RegistryImportMatch::Candidate), true, || {
+        CalleeOrigin::External
+    });
+    assert_eq!(result.match_status, MatchStatus::Candidate);
+    assert_eq!(result.callee_origin, CalleeOrigin::Registry);
+    assert_eq!(
+        result.evidence_kind,
+        ResolutionEvidenceKind::RegistryImportAmbiguous
+    );
+}
+
+#[test]
 fn parity_legacy_registry_without_package_uses_name_only_evidence() {
     let expected = ExpectedOutcome {
         match_status: MatchStatus::Resolved,

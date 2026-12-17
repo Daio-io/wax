@@ -121,6 +121,9 @@
 
 ### wax-lang-react
 
+- Match registry `package` values that name npm export subpaths, preserve the
+  observed import specifier in resolution evidence, and validate root imports
+  against configured package exports.
 - Derive React default subpath imports from exact and single-wildcard
   `package.json` exports when discovery proves they reach an existing public
   component. Rediscovery refreshes generated routes, preserves creator supplied

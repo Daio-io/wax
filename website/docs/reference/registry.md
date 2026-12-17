@@ -39,6 +39,18 @@ Known token categories are `color`, `spacing`, `typography`, `radius`,
 `elevation`, `aspect_ratio`, and `unknown`. Registries also accept `ratio`
 and `aspect-ratio` as input spellings for `aspect_ratio`.
 
+### React named imports
+
+Set `package` to the npm package name or to a specific subpath such as
+`@acme/ui/badge`. Rediscovery preserves that value when the subpath in
+`package.json` exports the component directly or through a re-export.
+
+Scan prefers the exact import specifier when multiple registry entries share
+a symbol. A subpath import can also match an entry for the package root. A
+root import can match a registered subpath only when configured package
+exports resolve that symbol through the module graph. Ambiguous root imports
+are candidates; unverified exports remain unresolved.
+
 ### React default imports
 
 Use the optional component field `react_default_imports` when a package
