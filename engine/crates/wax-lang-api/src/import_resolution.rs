@@ -228,19 +228,38 @@ impl RegistryComponentIndex {
             return Some(exact);
         }
         let root = npm_import_package_root(specifier);
+        let specifier_is_subpath = specifier != root;
         if self.names.get(name).is_some_and(|targets| {
             targets
                 .iter()
                 .any(|target| target.package.as_deref() == Some(root.as_str()))
         }) {
-            return self.resolve(name, Some(&root));
+            let root_match = self.resolve(name, Some(&root));
+            if specifier_is_subpath {
+                let symbol = root_match.as_ref()?.1?.symbol.to_ascii_lowercase();
+                if specifier.rsplit('/').next()? != symbol {
+                    return Some(exact);
+                }
+            }
+            return root_match;
         }
-        let specifier_is_subpath = specifier != root;
         if !specifier_is_subpath {
-            let mut subpaths = targets_for_root(self, name, &root);
+            let mut subpaths = self.names.get(name).into_iter().flatten().filter(|target| {
+                target.package.as_deref().is_some_and(|package| {
+                    package != root && npm_import_package_root(package) == root
+                })
+            });
             if let Some(target) = subpaths.next() {
                 if subpaths.next().is_some() {
                     return Some((RegistryImportMatch::Candidate, None));
+                }
+                let package = target.package.as_deref()?;
+                if package.rsplit('/').next()?
+                    != self.components[target.component]
+                        .symbol
+                        .to_ascii_lowercase()
+                {
+                    return Some(exact);
                 }
                 return Some((
                     RegistryImportMatch::Resolved,
@@ -252,15 +271,10 @@ impl RegistryComponentIndex {
         let matching: Vec<_> = targets
             .iter()
             .filter(|target| {
-                target.package.as_deref().is_some_and(|package| {
-                    package == specifier
-                        || (specifier_is_subpath
-                            && package == root
-                            && npm_import_package_root(package) == package)
-                        || (!specifier_is_subpath
-                            && package != root
-                            && npm_import_package_root(package) == root)
-                })
+                target
+                    .package
+                    .as_deref()
+                    .is_some_and(|package| package == specifier)
             })
             .collect();
         if matching.len() > 1 {
@@ -495,8 +509,10 @@ mod tests {
     #[test]
     fn npm_registry_resolution_matches_package_subpaths_conservatively() {
         let index = |entries: &[Value]| RegistryComponentIndex::from_components(entries).unwrap();
-        let single_subpath =
-            index(&[serde_json::json!({"symbol":"Button","package":"@acme/ui/button"})]);
+        let single_subpath = index(&[
+            serde_json::json!({"symbol":"Button","package":"@acme/ui/button"}),
+            serde_json::json!({"symbol":"Button","package":"@other/ui/button"}),
+        ]);
         assert_eq!(
             single_subpath
                 .resolve_npm("Button", "@acme/ui/button")
@@ -507,6 +523,15 @@ mod tests {
         assert_eq!(
             single_subpath.resolve_npm("Button", "@acme/ui").unwrap().0,
             RegistryImportMatch::Resolved
+        );
+        assert_eq!(
+            single_subpath
+                .resolve_npm("Button", "@acme/ui")
+                .unwrap()
+                .1
+                .unwrap()
+                .registry_symbol,
+            "@acme/ui/button#Button"
         );
 
         let root_entry = index(&[serde_json::json!({"symbol":"Badge","package":"@acme/ui"})]);

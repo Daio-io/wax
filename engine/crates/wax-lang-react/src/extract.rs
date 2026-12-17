@@ -1340,8 +1340,18 @@ fn classify_jsx_usage(
                 })
         });
     let registry_match = name.as_deref().and_then(|name| match bare_npm_specifier {
+        Some(specifier) if registry.default_imports.contains_key(specifier) => {
+            registry.components.resolve(name, import_package.as_deref())
+        }
         Some(specifier) => registry.components.resolve_npm(name, specifier),
         None => registry.components.resolve(name, import_package.as_deref()),
+    });
+    let registry_match = registry_match.map(|(match_kind, target)| {
+        if match_kind == RegistryImportMatch::Candidate && target.is_none() {
+            (RegistryImportMatch::Mismatch, None)
+        } else {
+            (match_kind, target)
+        }
     });
     let import_ambiguous = registry_match.is_some_and(|(matched, _)| {
         matched == RegistryImportMatch::Candidate && bare_npm_specifier.is_some()
