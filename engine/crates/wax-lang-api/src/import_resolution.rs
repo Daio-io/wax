@@ -221,9 +221,7 @@ impl RegistryComponentIndex {
         name: &str,
         specifier: &str,
     ) -> Option<(RegistryImportMatch, Option<&DesignSystemComponent>)> {
-        let Some(exact) = self.resolve(name, Some(specifier)) else {
-            return None;
-        };
+        let exact = self.resolve(name, Some(specifier))?;
         if exact.0 != RegistryImportMatch::Mismatch {
             return Some(exact);
         }
