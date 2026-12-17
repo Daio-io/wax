@@ -30,7 +30,7 @@ use crate::files::is_declaration_file;
 use crate::module_graph::{normalize_relative_path, resolve_path_candidates};
 use crate::palette_discovery::{apply_token_evidence, discover_palette_tokens};
 use crate::public_exports::{
-    DiscoverySources, PublicBinding, PublicExports, public_bindings, relative_module_path,
+    DiscoverySources, PublicExports, public_bindings, relative_module_path,
 };
 use crate::swc_parse::ParsedReactModule;
 use crate::tailwind_theme::discover_theme_tokens;
@@ -134,11 +134,12 @@ pub fn discover_registry_details(
         &damaged_paths,
         &mut diagnostics,
     );
-    let bindings = &exports.bindings;
     let mut wanted = BTreeMap::<_, BTreeSet<_>>::new();
     let mut initializers = BTreeMap::<_, BTreeMap<_, _>>::new();
-    for binding in bindings
+    for binding in exports
+        .bindings
         .iter()
+        .chain(exports.subpath_bindings.values().flatten())
         .filter(|binding| binding.component_symbol.is_some())
     {
         wanted
@@ -191,7 +192,7 @@ pub fn discover_registry_details(
         .collect();
 
     let mut document = request.registry.clone();
-    enrich_components(&mut document, bindings, &declarations, &damaged_paths);
+    enrich_components(&mut document, &exports, &declarations, &damaged_paths);
     enrich_default_imports(
         &mut document,
         &request.registry,
@@ -1725,7 +1726,7 @@ fn non_empty(value: &str) -> Option<String> {
 
 fn enrich_components(
     document: &mut RegistryDocument,
-    bindings: &[PublicBinding<'_>],
+    exports: &PublicExports<'_>,
     declarations: &BTreeMap<&Path, SourceDeclarations<'_>>,
     damaged_paths: &DamagedReactSources,
 ) {
@@ -1739,14 +1740,23 @@ fn enrich_components(
                 .as_deref()
                 .is_none_or(|expected| package == Some(expected))
         };
-        let public = bindings
+        let public = exports
+            .bindings
             .iter()
+            .filter(|binding| matches_package(binding.package))
+            .chain(
+                component
+                    .package
+                    .as_deref()
+                    .and_then(|package| exports.subpath_bindings.get(package))
+                    .into_iter()
+                    .flatten(),
+            )
             .filter(|binding| {
                 binding
                     .component_symbol
                     .as_deref()
                     .is_some_and(matches_symbol)
-                    && matches_package(binding.package)
             })
             .find_map(|binding| {
                 let runtime = declarations

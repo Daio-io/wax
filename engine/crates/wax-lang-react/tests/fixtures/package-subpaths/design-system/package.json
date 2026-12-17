@@ -1,0 +1,9 @@
+{
+  "name": "@acme/ui",
+  "exports": {
+    ".": "./src/index.ts",
+    "./badge": "./src/badge.tsx",
+    "./button": "./src/button-entry.ts",
+    "./panel": "./src/panel.tsx"
+  }
+}

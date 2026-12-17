@@ -4,7 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 use thiserror::Error;
-use wax_contract::{CalleeOrigin, DesignSystemComponent, MatchStatus, ResolutionEvidenceKind};
+use wax_contract::{
+    CalleeOrigin, DesignSystemComponent, MatchStatus, ResolutionEvidenceKind,
+    react_default_import_package,
+};
 
 /// Errors returned while indexing registry component definitions.
 #[derive(Debug, Error)]
@@ -209,12 +212,50 @@ impl RegistryComponentIndex {
             Some(&self.components[target.component]),
         ))
     }
+
+    /// Resolves a named npm import, preferring an exact registry specifier.
+    ///
+    /// Subpath imports can fall back to a registry entry for their package root.
+    /// A root import can match a unique registered subpath for the name.
+    /// Returns no match when multiple registered subpaths claim that name.
+    #[must_use]
+    pub fn resolve_npm(
+        &self,
+        name: &str,
+        specifier: &str,
+    ) -> Option<(RegistryImportMatch, Option<&DesignSystemComponent>)> {
+        let exact = self.resolve(name, Some(specifier))?;
+        if exact.0 != RegistryImportMatch::Mismatch {
+            return Some(exact);
+        }
+        if let Some(root) = react_default_import_package(specifier) {
+            return self.resolve(name, Some(root));
+        }
+
+        let mut targets = self.names.get(name)?.iter().filter(|target| {
+            target
+                .package
+                .as_deref()
+                .and_then(react_default_import_package)
+                == Some(specifier)
+        });
+        let Some(target) = targets.next() else {
+            return Some(exact);
+        };
+        if targets.next().is_some() {
+            return None;
+        }
+        Some((
+            RegistryImportMatch::Resolved,
+            Some(&self.components[target.component]),
+        ))
+    }
 }
 
 /// Classifies a registry-backed usage site against the package implied by its import.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegistryImportMatch {
-    /// The import package exactly matches the registry package.
+    /// The import identifies the registry package.
     Resolved,
     /// The registry package is present, but import evidence is missing or ambiguous.
     Candidate,

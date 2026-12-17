@@ -992,3 +992,37 @@ export const Screen = () => <>
         ]
     );
 }
+
+#[test]
+fn scan_resolves_root_and_subpath_imports_for_either_registry_package_form() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/package-subpaths");
+    let mut request = scan_request(&root, "package-subpaths");
+    request.config.remove("packages");
+
+    let facts = ReactLanguage::new().scan(&request).unwrap();
+    let observed: Vec<_> = facts
+        .usage_sites
+        .iter()
+        .map(|site| {
+            (
+                site.symbol.as_str(),
+                site.match_status,
+                site.registry_symbol.as_deref(),
+            )
+        })
+        .collect();
+    use wax_contract::MatchStatus::{Resolved, Unresolved};
+    assert_eq!(
+        observed,
+        [
+            ("RootBadge", Resolved, Some("Badge")),
+            ("SubpathBadge", Resolved, Some("Badge")),
+            ("RootButton", Resolved, Some("Button")),
+            ("SubpathButton", Resolved, Some("Button")),
+            ("Panel", Resolved, Some("@acme/ui/panel#Panel")),
+            ("RootPanel", Unresolved, None),
+            ("SiblingBadge", Unresolved, None),
+            ("OtherBadge", Unresolved, None),
+        ]
+    );
+}

@@ -5327,3 +5327,50 @@ export default Table;
     );
     Ok(())
 }
+
+#[test]
+fn rediscovery_matches_components_at_their_exported_package_subpaths() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/package-subpaths");
+    let mut registry: RegistryDocument = serde_json::from_str(
+        &fs::read_to_string(root.join("design-system/registry.json")).unwrap(),
+    )
+    .unwrap();
+    registry.components[1].package = Some("@acme/ui/button".to_owned());
+
+    let result = discover_registry_details(&DiscoverRegistryRequest {
+        api_version: WIRE_API_VERSION,
+        language_id: "react".try_into().unwrap(),
+        repo_root: root.display().to_string(),
+        roots: vec!["design-system/src".to_owned()],
+        registry,
+    })
+    .unwrap();
+
+    let observed: Vec<_> = result
+        .document
+        .components
+        .iter()
+        .map(|component| {
+            let details = component.details.as_ref().unwrap();
+            (
+                component.package.as_deref().unwrap(),
+                details.source_evidence.as_ref().map(|evidence| {
+                    assert!(matches!(
+                        details.status,
+                        RegistryExtractionStatus::Complete | RegistryExtractionStatus::Partial
+                    ));
+                    evidence.path.as_str()
+                }),
+            )
+        })
+        .collect();
+    assert_eq!(
+        observed,
+        [
+            ("@acme/ui/badge", Some("design-system/src/badge.tsx")),
+            ("@acme/ui/button", Some("design-system/src/button.tsx")),
+            ("@acme/ui/panel", Some("design-system/src/panel.tsx")),
+            ("@acme/ui/button", None),
+        ]
+    );
+}

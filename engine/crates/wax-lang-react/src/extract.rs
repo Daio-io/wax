@@ -1329,11 +1329,21 @@ fn classify_jsx_usage(
     {
         return None;
     }
-    let registry_match = name
-        .as_deref()
-        .and_then(|name| registry.components.resolve(name, import_package.as_deref()));
+    let npm_specifier = import
+        .map(|binding| binding.source_specifier.as_str())
+        .filter(|specifier| {
+            !module_graph.is_path_alias(specifier)
+                && !is_path_like_import(specifier)
+                && import_package.as_deref().is_some_and(|package| {
+                    *specifier == package
+                        || wax_contract::react_default_import_package(specifier) == Some(package)
+                })
+        });
+    let registry_match = name.as_deref().and_then(|name| match npm_specifier {
+        Some(specifier) => registry.components.resolve_npm(name, specifier),
+        None => registry.components.resolve(name, import_package.as_deref()),
+    });
     let target = registry_match.and_then(|(_, target)| target);
-    // JS imports are never ambiguous for registry classification.
     let classification = classify_registry_usage(
         registry_match.map(|(classification, _)| classification),
         false,

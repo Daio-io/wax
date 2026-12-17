@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "components": [
+    { "id": "ui.badge", "symbol": "Badge", "package": "@acme/ui/badge" },
+    { "id": "ui.button", "symbol": "Button", "package": "@acme/ui" },
+    { "id": "ui.panel", "symbol": "Panel", "package": "@acme/ui/panel" },
+    { "id": "wrong.panel", "symbol": "Panel", "package": "@acme/ui/button" }
+  ]
+}
