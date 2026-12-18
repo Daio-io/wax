@@ -1,93 +1,93 @@
 [
   {
     "id": "compose",
-    "version": "0.14.0-alpha.1",
+    "version": "0.14.1-alpha.1",
     "api_version": 1,
     "targets": {
       "aarch64-apple-darwin": {
-        "url": "https://github.com/Daio-io/wax/releases/download/v0.14.0-alpha.1/wax-lang-compose-0.14.0-alpha.1-aarch64-apple-darwin.tar.gz",
-        "sha256": "e08072874f78a0e1b945d31142e5df963d3da8b416d2b35ebfcdbc0c39c2ff3d"
+        "url": "https://github.com/Daio-io/wax/releases/download/v0.14.1-alpha.1/wax-lang-compose-0.14.1-alpha.1-aarch64-apple-darwin.tar.gz",
+        "sha256": "96bb4299559a96e9e504f1b2857ad49a36236277286cd0df09d383f6d4f8041a"
       },
       "aarch64-unknown-linux-gnu": {
-        "url": "https://github.com/Daio-io/wax/releases/download/v0.14.0-alpha.1/wax-lang-compose-0.14.0-alpha.1-aarch64-unknown-linux-gnu.tar.gz",
-        "sha256": "306dd3069c4e07001b82e1489d47c267e4c5a3caa572f6f103f99605d992964f"
+        "url": "https://github.com/Daio-io/wax/releases/download/v0.14.1-alpha.1/wax-lang-compose-0.14.1-alpha.1-aarch64-unknown-linux-gnu.tar.gz",
+        "sha256": "a088fc10e1f8a2bcd4d1c1eef98b7f7ba112f0a99e49acee0d4a3131a4b8dd45"
       },
       "x86_64-apple-darwin": {
-        "url": "https://github.com/Daio-io/wax/releases/download/v0.14.0-alpha.1/wax-lang-compose-0.14.0-alpha.1-x86_64-apple-darwin.tar.gz",
-        "sha256": "53078a6676244a4f84f8a7fb30b835016729083cfc2a119da25fa27bb891fe35"
+        "url": "https://github.com/Daio-io/wax/releases/download/v0.14.1-alpha.1/wax-lang-compose-0.14.1-alpha.1-x86_64-apple-darwin.tar.gz",
+        "sha256": "986a9d857b327f849b0b37484f10530d8b6007ba86de83aa9940753a8ba8f5fb"
       },
       "x86_64-unknown-linux-gnu": {
-        "url": "https://github.com/Daio-io/wax/releases/download/v0.14.0-alpha.1/wax-lang-compose-0.14.0-alpha.1-x86_64-unknown-linux-gnu.tar.gz",
-        "sha256": "e9270e0dad2fa6062301ecf745d65cb11bc1fba3bd9b605df925a2037d2d0e81"
+        "url": "https://github.com/Daio-io/wax/releases/download/v0.14.1-alpha.1/wax-lang-compose-0.14.1-alpha.1-x86_64-unknown-linux-gnu.tar.gz",
+        "sha256": "ba204793dae13058f1295401c2f562680a5b921a14a30f788fac2be9f8524fc8"
       }
     }
   },
   {
     "id": "basic",
-    "version": "0.14.0-alpha.1",
+    "version": "0.14.1-alpha.1",
     "api_version": 1,
     "targets": {
       "aarch64-apple-darwin": {
-        "url": "https://github.com/Daio-io/wax/releases/download/v0.14.0-alpha.1/wax-lang-basic-0.14.0-alpha.1-aarch64-apple-darwin.tar.gz",
-        "sha256": "3fe4aef6a4966aeb04aa9ab5f16758245de14daa0970c2004139f10afe12fce1"
+        "url": "https://github.com/Daio-io/wax/releases/download/v0.14.1-alpha.1/wax-lang-basic-0.14.1-alpha.1-aarch64-apple-darwin.tar.gz",
+        "sha256": "a468cff99af1553f9d77c6d8d7e7e65a0470e960b5c98534eca9824e2a367c6f"
       },
       "aarch64-unknown-linux-gnu": {
-        "url": "https://github.com/Daio-io/wax/releases/download/v0.14.0-alpha.1/wax-lang-basic-0.14.0-alpha.1-aarch64-unknown-linux-gnu.tar.gz",
-        "sha256": "fd2b22f04eba759efc600a8d4be9bc730cb02dfe2d464c81fb9a836caa22cb4f"
+        "url": "https://github.com/Daio-io/wax/releases/download/v0.14.1-alpha.1/wax-lang-basic-0.14.1-alpha.1-aarch64-unknown-linux-gnu.tar.gz",
+        "sha256": "8d673a259c46250f17bb64eb437ca7dfe1f87a66c1cafc8bed09fe90c1f1bf81"
       },
       "x86_64-apple-darwin": {
-        "url": "https://github.com/Daio-io/wax/releases/download/v0.14.0-alpha.1/wax-lang-basic-0.14.0-alpha.1-x86_64-apple-darwin.tar.gz",
-        "sha256": "623e58d83d00f6848d30470cd9506afc476cbfc3e8f526b402345971dc1d80db"
+        "url": "https://github.com/Daio-io/wax/releases/download/v0.14.1-alpha.1/wax-lang-basic-0.14.1-alpha.1-x86_64-apple-darwin.tar.gz",
+        "sha256": "fd4065c9d89d802735e10dffccde03314d775fe7ccac198ea9b94b5af378ba65"
       },
       "x86_64-unknown-linux-gnu": {
-        "url": "https://github.com/Daio-io/wax/releases/download/v0.14.0-alpha.1/wax-lang-basic-0.14.0-alpha.1-x86_64-unknown-linux-gnu.tar.gz",
-        "sha256": "267483014fb0f2cdc16292a90b3dc36504a4ac4289dcd030a0b15adecbb5219e"
+        "url": "https://github.com/Daio-io/wax/releases/download/v0.14.1-alpha.1/wax-lang-basic-0.14.1-alpha.1-x86_64-unknown-linux-gnu.tar.gz",
+        "sha256": "5f6b6c24880b7542457dcb74f7559e5b82e1d555cc1b32c3146b222cf8ff9863"
       }
     }
   },
   {
     "id": "react",
-    "version": "0.14.0-alpha.1",
+    "version": "0.14.1-alpha.1",
     "api_version": 1,
     "targets": {
       "aarch64-apple-darwin": {
-        "url": "https://github.com/Daio-io/wax/releases/download/v0.14.0-alpha.1/wax-lang-react-0.14.0-alpha.1-aarch64-apple-darwin.tar.gz",
-        "sha256": "eebf0c83cf553a921d9b6c1461783a1bb6ef1a3d74d8749a57f88161fd1fbee3"
+        "url": "https://github.com/Daio-io/wax/releases/download/v0.14.1-alpha.1/wax-lang-react-0.14.1-alpha.1-aarch64-apple-darwin.tar.gz",
+        "sha256": "c35bf118942c1c1d8f65312ed386a7114b557e45e9c9fd29d2b29daba2730381"
       },
       "aarch64-unknown-linux-gnu": {
-        "url": "https://github.com/Daio-io/wax/releases/download/v0.14.0-alpha.1/wax-lang-react-0.14.0-alpha.1-aarch64-unknown-linux-gnu.tar.gz",
-        "sha256": "ad05929cd3e3d5ae46081aefaefe30e72f5bf9b2ffa7d3a034c32a1bdb2881d3"
+        "url": "https://github.com/Daio-io/wax/releases/download/v0.14.1-alpha.1/wax-lang-react-0.14.1-alpha.1-aarch64-unknown-linux-gnu.tar.gz",
+        "sha256": "4ff93e03060560dd6f0bc19c5d6d48a0d8bf5ef960ef24f93b872a13f2aa6a27"
       },
       "x86_64-apple-darwin": {
-        "url": "https://github.com/Daio-io/wax/releases/download/v0.14.0-alpha.1/wax-lang-react-0.14.0-alpha.1-x86_64-apple-darwin.tar.gz",
-        "sha256": "68acc6b9c535a14f1979c3a90ebda8712de0e82cc5104f8d953cfbde4bc8eb69"
+        "url": "https://github.com/Daio-io/wax/releases/download/v0.14.1-alpha.1/wax-lang-react-0.14.1-alpha.1-x86_64-apple-darwin.tar.gz",
+        "sha256": "ceedae1d869e3de0a8d43869e5f0cc4cbc389687831d28e46d24ec544cdc5392"
       },
       "x86_64-unknown-linux-gnu": {
-        "url": "https://github.com/Daio-io/wax/releases/download/v0.14.0-alpha.1/wax-lang-react-0.14.0-alpha.1-x86_64-unknown-linux-gnu.tar.gz",
-        "sha256": "40bf569654aecee5281a1cb5a30d3a6e0e49aa5ed0e244316b59cc096974776d"
+        "url": "https://github.com/Daio-io/wax/releases/download/v0.14.1-alpha.1/wax-lang-react-0.14.1-alpha.1-x86_64-unknown-linux-gnu.tar.gz",
+        "sha256": "632e7c7ad9d83c21648b9ed0d3cab812441d0320295e7b0bca458c906a5744a5"
       }
     }
   },
   {
     "id": "swift",
-    "version": "0.14.0-alpha.1",
+    "version": "0.14.1-alpha.1",
     "api_version": 1,
     "targets": {
       "aarch64-apple-darwin": {
-        "url": "https://github.com/Daio-io/wax/releases/download/v0.14.0-alpha.1/wax-lang-swift-0.14.0-alpha.1-aarch64-apple-darwin.tar.gz",
-        "sha256": "f3fbdc7b13daffa5ca34836c39ff77388f8946e3fda155facfd37e89612b2b63"
+        "url": "https://github.com/Daio-io/wax/releases/download/v0.14.1-alpha.1/wax-lang-swift-0.14.1-alpha.1-aarch64-apple-darwin.tar.gz",
+        "sha256": "7f360c011b853d3d2f99d7504abdca34a6d39e93c299929f0773dc2a7335796b"
       },
       "aarch64-unknown-linux-gnu": {
-        "url": "https://github.com/Daio-io/wax/releases/download/v0.14.0-alpha.1/wax-lang-swift-0.14.0-alpha.1-aarch64-unknown-linux-gnu.tar.gz",
-        "sha256": "c43c7659f8f873f6feb3ccc7f12ff124a9b533ba906d9b3771c4a1a1c2a22109"
+        "url": "https://github.com/Daio-io/wax/releases/download/v0.14.1-alpha.1/wax-lang-swift-0.14.1-alpha.1-aarch64-unknown-linux-gnu.tar.gz",
+        "sha256": "ccb7da10b5330bdf88ae9d880150cc05a3b7e5db7a0f332f6e73565019008220"
       },
       "x86_64-apple-darwin": {
-        "url": "https://github.com/Daio-io/wax/releases/download/v0.14.0-alpha.1/wax-lang-swift-0.14.0-alpha.1-x86_64-apple-darwin.tar.gz",
-        "sha256": "23524017ba010bb4916135aa69f9bdddffb194838edad7de7562c1bd1c96ffd8"
+        "url": "https://github.com/Daio-io/wax/releases/download/v0.14.1-alpha.1/wax-lang-swift-0.14.1-alpha.1-x86_64-apple-darwin.tar.gz",
+        "sha256": "f5dca9ed18eed4fd125c46037b4d7d3a9c83f75a56638a2bee42329110124e98"
       },
       "x86_64-unknown-linux-gnu": {
-        "url": "https://github.com/Daio-io/wax/releases/download/v0.14.0-alpha.1/wax-lang-swift-0.14.0-alpha.1-x86_64-unknown-linux-gnu.tar.gz",
-        "sha256": "90f51377bafa94ebbca71f7ba066fded49fb39ffcaad60554950745cd5968c4d"
+        "url": "https://github.com/Daio-io/wax/releases/download/v0.14.1-alpha.1/wax-lang-swift-0.14.1-alpha.1-x86_64-unknown-linux-gnu.tar.gz",
+        "sha256": "877e5dee83c4fee78858fcda3d4e1c910e4202d3316a81b8f028b2c2a54591b8"
       }
     }
   }
