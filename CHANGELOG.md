@@ -31,6 +31,10 @@
 
 ### Added
 
+- `wax search`, `wax component`, and `wax token` default `--design-system` and
+  `--language` from `WAX_DESIGN_SYSTEM` and `WAX_LANGUAGE`. Flags take
+  precedence, and `wax scan` ignores the variables.
+
 - `wax component --compact` and `wax token --compact` print only the facts an
   agent needs to use an entry: import package, parameters with allowed values
   and defaults, guidance, extraction gaps, and sibling components declared in

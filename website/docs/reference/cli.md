@@ -167,6 +167,13 @@ refresh. Bare selectors preserve app/remembered precedence. Add `--tag` for expl
 forbid fetching. JSON failures use the typed lookup-error envelope. See the
 [search guide](../guides/search.md).
 
+When `--design-system` or `--language` is absent, `wax search`,
+`wax component`, and `wax token` read `WAX_DESIGN_SYSTEM` and `WAX_LANGUAGE`.
+A flag always wins over its variable. Set them once per shell or agent session
+instead of repeating selectors; an exported but empty variable is an error, so
+unset it instead. `wax scan` ignores these variables, so a CI environment
+cannot switch a configured-app scan to a configless one.
+
 `--compact` emits a terse text shortlist for agents: `results=N`, then a
 `snapshot` line (`language` and `digest`, plus `source` when results come from
 more than one source) for each run of results from one snapshot, then one

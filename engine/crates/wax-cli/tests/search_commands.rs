@@ -77,6 +77,9 @@ fn run_wax(wax_home: &Path, repo: &Path, args: &[&str]) -> std::process::Output 
         .args(["--repo-root"])
         .arg(repo)
         .env("WAX_HOME", wax_home)
+        // Selector defaults from the developer's shell must not leak into tests.
+        .env_remove("WAX_DESIGN_SYSTEM")
+        .env_remove("WAX_LANGUAGE")
         .output()
         .expect("spawn wax")
 }
@@ -1650,5 +1653,117 @@ fn token_detail_retains_ordered_css_variant_links_retrievable_by_id() {
             "color(display-p3 0.247 0.556 0.969)",
             "color(display-p3 0.247 0.556 0.969)"
         ]
+    );
+}
+
+fn run_wax_with_env(
+    wax_home: &Path,
+    repo: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_wax"));
+    command
+        .args(args)
+        .args(["--repo-root"])
+        .arg(repo)
+        .env("WAX_HOME", wax_home)
+        .env_remove("WAX_DESIGN_SYSTEM")
+        .env_remove("WAX_LANGUAGE");
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command.output().expect("spawn wax")
+}
+
+#[test]
+fn lookup_selectors_default_from_environment() {
+    let root = TestDir::new("lookup-env-defaults");
+    let wax_home = root.path.join("wax-home");
+    let repo = root.path.join("repo");
+    fs::create_dir_all(&wax_home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let registry = root.path.join("registry.json");
+    write_registry(&registry, fixture_registry());
+    remember_local_registry(&wax_home, "acme", &registry);
+    let env = [("WAX_DESIGN_SYSTEM", "acme"), ("WAX_LANGUAGE", "react")];
+
+    let with_env = run_wax_with_env(&wax_home, &repo, &["search", "primary", "--compact"], &env);
+    let with_flags = run_wax_with_env(
+        &wax_home,
+        &repo,
+        &[
+            "search",
+            "primary",
+            "--design-system",
+            "acme",
+            "--language",
+            "react",
+            "--compact",
+        ],
+        &[],
+    );
+    assert!(
+        with_env.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&with_env.stderr)
+    );
+    assert_eq!(with_env.stdout, with_flags.stdout);
+
+    let detail = run_wax_with_env(
+        &wax_home,
+        &repo,
+        &["component", "ds.button", "--compact"],
+        &env,
+    );
+    assert!(
+        detail.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&detail.stderr)
+    );
+    assert!(
+        String::from_utf8(detail.stdout)
+            .unwrap()
+            .starts_with("component\tds.button\tButton\n")
+    );
+}
+
+#[test]
+fn lookup_selector_flags_override_environment() {
+    let root = TestDir::new("lookup-env-override");
+    let wax_home = root.path.join("wax-home");
+    let repo = root.path.join("repo");
+    fs::create_dir_all(&wax_home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let registry = root.path.join("registry.json");
+    write_registry(&registry, fixture_registry());
+    remember_local_registry(&wax_home, "acme", &registry);
+
+    let output = run_wax_with_env(
+        &wax_home,
+        &repo,
+        &["search", "primary", "--design-system", "acme", "--compact"],
+        &[("WAX_DESIGN_SYSTEM", "not-remembered")],
+    );
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .starts_with("results=2\n")
+    );
+
+    let from_env = run_wax_with_env(
+        &wax_home,
+        &repo,
+        &["search", "primary", "--compact"],
+        &[("WAX_DESIGN_SYSTEM", "not-remembered")],
+    );
+    assert!(
+        !from_env.status.success(),
+        "an unknown environment selector must fail like the flag"
     );
 }

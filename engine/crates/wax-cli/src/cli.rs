@@ -66,10 +66,17 @@ pub enum SearchEntryKind {
 #[derive(Debug, Args)]
 pub struct LookupCommonArgs {
     /// Remembered design-system id, publisher id, or explicit path/URL.
-    #[arg(long = "design-system", value_name = "ID_OR_SOURCE")]
+    ///
+    /// Defaults to `WAX_DESIGN_SYSTEM` when the flag is absent, so agents and
+    /// scripts can set the selector once instead of repeating it.
+    #[arg(
+        long = "design-system",
+        value_name = "ID_OR_SOURCE",
+        env = "WAX_DESIGN_SYSTEM"
+    )]
     pub design_system: Option<String>,
-    /// Restrict lookup to one language.
-    #[arg(long = "language", value_name = "ID")]
+    /// Restrict lookup to one language. Defaults to `WAX_LANGUAGE`.
+    #[arg(long = "language", value_name = "ID", env = "WAX_LANGUAGE")]
     pub language: Option<LanguageId>,
     /// Resolve only already cached registry snapshots.
     #[arg(long)]
