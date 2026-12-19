@@ -8,3 +8,4 @@ release/artifacts/
 
 # npm wrapper downloads host binaries during local postinstall smoke tests
 packages/cli/bin/
+benchmarks/agent-lookup/.cache/

@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "wax": {
+    "version": "0.13.0-alpha.1"
+  },
+  "defaults": {
+    "agent": "claude-code",
+    "model": "claude-sonnet-5-5",
+    "reps": 3,
+    "concurrency": 2,
+    "timeoutMinutes": 15,
+    "maxTurns": 60,
+    "maxBudgetUsdPerRun": 5,
+    "estimatedUsdPerRun": 0.75,
+    "estimatedMinutesPerRun": 5
+  },
+  "systems": ["shadcn", "radix-themes", "neobrutalism"],
+  "tasks": ["sign-in", "settings", "project-list"],
+  "arms": {
+    "baseline": {
+      "label": "Code lookup",
+      "description": "The agent reads the design system's source or installed package to find components. Wax is not on PATH.",
+      "wax": false,
+      "promptFile": "arms/baseline.md"
+    },
+    "wax": {
+      "label": "Wax search",
+      "description": "The agent is told to look components and tokens up with Wax against the public registry, with the wax-search skill in the workspace. It may read source only when Wax lacks a fact.",
+      "wax": true,
+      "skill": "wax-search",
+      "promptFile": "arms/wax.md"
+    }
+  },
+  "report": {
+    "readme": "README.md",
+    "websitePage": "website/docs/benchmarks.md",
+    "websiteChart": "website/static/img/benchmarks/agent-lookup-tokens.svg"
+  }
+}
