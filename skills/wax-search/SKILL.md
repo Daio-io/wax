@@ -27,7 +27,8 @@ Use `wax` if `command -v wax` finds it; otherwise run every command through
 
 1. **Context.** In a configured app, pass no `--design-system`. Otherwise pass
    one with `--design-system` (`wax registry list` shows remembered ids) and add
-   `--language` when needed. Reuse the same selectors on every command.
+   `--language` when needed. Reuse the same selectors on every command, or
+   export them once as `WAX_DESIGN_SYSTEM` and `WAX_LANGUAGE`; flags still win.
 2. **Search.** `wax search "<intent>" --compact --limit 5`, adding
    `--kind component` or `--kind token`. Output: `results=N`, a `snapshot` line
    with the `digest`, then `kind<TAB>id<TAB>label` lines.

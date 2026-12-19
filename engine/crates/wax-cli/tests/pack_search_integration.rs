@@ -177,6 +177,9 @@ fn run_wax(wax_home: &Path, repo: &Path, args: &[&str]) -> std::process::Output 
         .args(["--repo-root"])
         .arg(repo)
         .env("WAX_HOME", wax_home)
+        // Selector defaults from the developer's shell must not leak into tests.
+        .env_remove("WAX_DESIGN_SYSTEM")
+        .env_remove("WAX_LANGUAGE")
         .output()
         .expect("spawn wax")
 }
