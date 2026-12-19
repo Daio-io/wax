@@ -42,14 +42,16 @@ pub struct LookupCommandOptions {
 pub struct SearchCommandOptions {
     /// Shared lookup selection options.
     pub lookup: LookupCommandOptions,
-    /// Fuzzy search query.
-    pub query: String,
+    /// Fuzzy search queries. More than one requires `compact`.
+    pub queries: Vec<String>,
     /// Optional entry-kind filter.
     pub kind: Option<RegistryEntryKind>,
     /// Maximum results across every selected snapshot.
     pub limit: u32,
     /// Whether to emit the terse agent-oriented shortlist.
     pub compact: bool,
+    /// Whether compact output also prints each query's top result as detail.
+    pub details: bool,
 }
 
 /// Options for `wax component` and `wax token`.
@@ -107,21 +109,62 @@ pub fn run_search(
     options: SearchCommandOptions,
     writer: &mut impl Write,
 ) -> Result<(), SearchCommandError> {
-    let snapshots = resolve_snapshots(&options.lookup, None)?;
-    let response = search_registry_entries(
-        &snapshots,
-        &options.query,
-        &RegistrySearchOptions {
-            kind: options.kind,
-            language: options.lookup.language.clone(),
-            limit: Some(options.limit),
-        },
-    )?;
-    if options.compact {
-        write_search_compact(&response, writer)
-    } else {
-        write_search_output(options.lookup.format, &response, writer)
+    if options.queries.len() > 1 && !options.compact {
+        return Err(RegistryLookupError::new(
+            RegistryLookupErrorCode::InvalidArgument,
+            "several queries require --compact; the text and JSON formats describe one query",
+        )
+        .into());
     }
+    let snapshots = resolve_snapshots(&options.lookup, None)?;
+    let search_options = RegistrySearchOptions {
+        kind: options.kind,
+        language: options.lookup.language.clone(),
+        limit: Some(options.limit),
+    };
+    let several = options.queries.len() > 1;
+    for query in &options.queries {
+        let response = search_registry_entries(&snapshots, query, &search_options)?;
+        if !options.compact {
+            return write_search_output(options.lookup.format, &response, writer);
+        }
+        if several {
+            writeln!(writer, "query={}", compact_field(query)).map_err(write_error)?;
+        }
+        write_search_compact(&response, writer)?;
+        if options.details
+            && let Some(top) = response.results.first()
+        {
+            write_top_result_detail(&snapshots, top, writer)?;
+        }
+    }
+    Ok(())
+}
+
+/// Writes `detail<TAB><id>` and the compact detail body for a search result,
+/// read from the same snapshot that produced the result so the handoff stays
+/// snapshot-pinned without a separate `--snapshot` call.
+fn write_top_result_detail(
+    snapshots: &[wax_core::registry_cache::RegistrySnapshot],
+    top: &wax_contract::RegistrySearchResult,
+    writer: &mut impl Write,
+) -> Result<(), SearchCommandError> {
+    let pinned = snapshots
+        .iter()
+        .filter(|snapshot| {
+            snapshot.reference.digest == top.snapshot.digest
+                && snapshot.reference.source == top.snapshot.source
+                && snapshot.reference.language == top.snapshot.language
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let detail = lookup_registry_entry(&pinned, top.kind, &top.id)?;
+    let (siblings, more) = same_file_siblings(snapshots, &detail);
+    writeln!(writer, "detail\t{}", compact_field(&top.id)).map_err(write_error)?;
+    for line in compact_detail_body(&detail, &siblings, more) {
+        writeln!(writer, "{line}").map_err(write_error)?;
+    }
+    Ok(())
 }
 
 /// Runs `wax component` or `wax token`.
@@ -376,6 +419,19 @@ fn write_detail_compact(
         compact_field(label),
     )
     .map_err(write_error)?;
+    for line in compact_detail_body(response, siblings, more_siblings) {
+        writeln!(writer, "{line}").map_err(write_error)?;
+    }
+    Ok(())
+}
+
+/// The `name: value` fact lines of compact detail, without the header line.
+fn compact_detail_body(
+    response: &RegistryDetailResponse,
+    siblings: &[serde_json::Value],
+    more_siblings: usize,
+) -> Vec<String> {
+    let entry = &response.entry;
     let mut lines = Vec::new();
     if let Some(package) = entry_str(entry, "package") {
         lines.push(format!("package: {}", exact_fact(package)));
@@ -411,10 +467,7 @@ fn write_detail_compact(
             "sibling +{more_siblings} more (search to list them)"
         ));
     }
-    for line in lines {
-        writeln!(writer, "{line}").map_err(write_error)?;
-    }
-    Ok(())
+    lines
 }
 
 fn compact_detail_lines(details: &serde_json::Value, lines: &mut Vec<String>) {

@@ -95,8 +95,9 @@ pub struct LookupCommonArgs {
 /// Arguments for `wax search`.
 #[derive(Debug, Args)]
 pub struct SearchArgs {
-    /// Fuzzy search query.
-    pub query: String,
+    /// Fuzzy search query. With `--compact`, pass several to search them in one call.
+    #[arg(value_name = "QUERY", required = true, num_args = 1..)]
+    pub queries: Vec<String>,
     #[command(flatten)]
     /// Shared lookup selection flags.
     pub common: LookupCommonArgs,
@@ -109,6 +110,9 @@ pub struct SearchArgs {
     /// Emit a terse agent-oriented shortlist instead of rich text.
     #[arg(long, conflicts_with = "format")]
     pub compact: bool,
+    /// With `--compact`, also print each query's top result as compact detail.
+    #[arg(long, requires = "compact")]
+    pub details: bool,
 }
 
 /// Arguments for `wax component` and `wax token`.
