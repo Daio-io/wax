@@ -35,6 +35,9 @@
   agent needs to use an entry: import package, parameters with allowed values
   and defaults, guidance, extraction gaps, and sibling components declared in
   the same file (such as `CardHeader` for `Card`) with their parameters.
+- The `wax-search` skill tells agents to write Wax flags inline instead of in a
+  shell variable, which zsh passes as one argument, and to batch searches and
+  detail lookups into one command each.
 - The `wax-search` skill tells agents to read source only when a missing fact
   blocks the task, not for every reported `gap`, and to find tokens with
   `wax search --kind token` instead of reading theme files.
