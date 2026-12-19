@@ -23,6 +23,19 @@ facts Wax returns. Use `--compact` on every lookup.
 Use `wax` if `command -v wax` finds it; otherwise run every command through
 `npx --yes @waxhq/wax@alpha`.
 
+Write flags inline on every command. Never store several flags in one shell
+variable (`F="--design-system x --language react"; wax search card $F`): zsh
+passes the whole string as one argument and Wax rejects it.
+
+Each tool call costs a round trip, so batch lookups. Run all searches in one
+command, then fetch every detail you need in one command:
+
+```bash
+for q in card switch select button; do
+  wax search "$q" --design-system acme --language react --kind component --compact --limit 3
+done
+```
+
 ## Workflow
 
 1. **Context.** In a configured app, pass no `--design-system`. Otherwise pass
