@@ -153,9 +153,10 @@ accepts the same arguments. New scripts should prefer the namespaced command.
 Fuzzy-search registry components and tokens.
 
 ```text
-wax search <query> [--design-system ID_OR_SOURCE] [--language ID]
+wax search <query>... [--design-system ID_OR_SOURCE] [--language ID]
   [--offline] [--format text|json] [--tag TAG_OR_COMMIT]
   [--repo-root PATH] [--kind component|token] [--limit N] [--compact]
+  [--details]
 ```
 
 The output `--format` is `text` (default) or `json`. `--kind` accepts exactly
@@ -180,6 +181,13 @@ more than one source) for each run of results from one snapshot, then one
 `kind<TAB>id<TAB>label` line per result. Pass the snapshot's `digest` to
 `wax component` or `wax token` with the same selectors. It conflicts with an
 explicit `--format`; default text and JSON output remain unchanged.
+
+With `--compact`, pass several queries to search them in one call; each block
+starts with a `query=<q>` line, and a single query prints no such line. Text and
+JSON output accept one query. `--details` (requires `--compact`) adds, after
+each query's results, a `detail<TAB><id>` line followed by the compact detail
+lines of that query's top result, read from the same snapshot. Queries with no
+results print only `results=0`.
 
 ## `wax component`
 

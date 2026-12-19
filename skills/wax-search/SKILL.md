@@ -27,14 +27,15 @@ Write flags inline on every command. Never store several flags in one shell
 variable (`F="--design-system x --language react"; wax search card $F`): zsh
 passes the whole string as one argument and Wax rejects it.
 
-Each tool call costs a round trip, so batch lookups. Run all searches in one
-command, then fetch every detail you need in one command:
+Each tool call costs a round trip, so batch lookups. Search every intent and get
+each top result's detail in one command:
 
 ```bash
-for q in card switch select button; do
-  wax search "$q" --design-system acme --language react --kind component --compact --limit 3
-done
+wax search card switch select button --design-system acme --language react \
+  --kind component --compact --limit 3 --details
 ```
+
+If you need details for other results, fetch them all in one command too.
 
 ## Workflow
 
@@ -42,15 +43,18 @@ done
    one with `--design-system` (`wax registry list` shows remembered ids) and add
    `--language` when needed. Reuse the same selectors on every command, or
    export them once as `WAX_DESIGN_SYSTEM` and `WAX_LANGUAGE`; flags still win.
-2. **Search.** `wax search "<intent>" --compact --limit 5`, adding
-   `--kind component` or `--kind token`. Output: `results=N`, a `snapshot` line
-   with the `digest`, then `kind<TAB>id<TAB>label` lines.
-3. **Choose.** Take the exact `id` and the `digest` above it. If several results
-   fit, narrow the query or ask; never silently take the first. Rerun with
-   `--format json` (not with `--compact`) only when you need summaries,
-   `aliases` and `tags` to choose.
-4. **Detail.** `wax component <id> --snapshot <digest> --compact` (or
-   `wax token`). Lines:
+2. **Search and detail in one call.** Put every intent in one command:
+   `wax search card switch "select menu" --kind component --compact --limit 3 --details`.
+   Each query prints `query=<q>`, `results=N`, a `snapshot` line with the
+   `digest`, `kind<TAB>id<TAB>label` lines, then `detail<TAB><id>` and the
+   compact facts of its top result (format below).
+3. **Choose.** Use the top result's detail when it fits. If another result fits
+   better, fetch it with the next step, passing the `digest` above it. If
+   several fit, narrow the query or ask; never silently take the first. Rerun
+   with `--format json` (one query, not with `--compact`) only when you need
+   summaries, `aliases` and `tags` to choose.
+4. **More detail.** `wax component <id> --snapshot <digest> --compact` (or
+   `wax token`) for results other than the top one. Detail lines:
    - `package:` is the import path. `param name?: Type(a|b) = default` lists a
      prop; `?` means optional.
    - `param ...: <type>` means the component also accepts that type's props.

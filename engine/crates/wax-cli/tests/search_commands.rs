@@ -1767,3 +1767,145 @@ fn lookup_selector_flags_override_environment() {
         "an unknown environment selector must fail like the flag"
     );
 }
+
+fn one_shot_registry() -> &'static str {
+    r##"{
+  "schema_version": 1,
+  "language": "react",
+  "components": [
+    { "id": "ds.card", "symbol": "Card", "package": "@/ui/card",
+      "details": { "status": "complete", "source_evidence": { "path": "ui/card.tsx" },
+        "signature": { "parameters": [{ "name": "size", "type_text": "\"sm\" | \"md\"", "required": false }] } } },
+    { "id": "ds.card-title", "symbol": "CardTitle", "package": "@/ui/card",
+      "details": { "status": "complete", "source_evidence": { "path": "ui/card.tsx" },
+        "signature": { "parameters": [{ "name": "props", "type_text": "ComponentProps<\"div\">", "package": "react" }] } } },
+    { "id": "ds.switch", "symbol": "Switch", "package": "@/ui/switch",
+      "details": { "status": "complete", "source_evidence": { "path": "ui/switch.tsx" } } }
+  ],
+  "tokens": []
+}"##
+}
+
+fn remember_one_shot(name: &str) -> (TestDir, std::path::PathBuf, std::path::PathBuf, String) {
+    let root = TestDir::new(name);
+    let wax_home = root.path.join("wax-home");
+    let repo = root.path.join("repo");
+    fs::create_dir_all(&wax_home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let registry = root.path.join("registry.json");
+    write_registry(&registry, one_shot_registry());
+    let digest = sha256_hex(one_shot_registry().as_bytes());
+    remember_local_registry(&wax_home, "acme", &registry);
+    (root, wax_home, repo, digest)
+}
+
+#[test]
+fn search_compact_accepts_several_queries_in_one_call() {
+    let (_root, wax_home, repo, digest) = remember_one_shot("search-several-queries");
+    let output = run_wax(
+        &wax_home,
+        &repo,
+        &[
+            "search",
+            "card title",
+            "switch",
+            "--design-system",
+            "acme",
+            "--compact",
+            "--limit",
+            "1",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!(
+            "query=card title\nresults=1\nsnapshot\tlanguage=react\tdigest={digest}\ncomponent\tds.card-title\tCardTitle\nquery=switch\nresults=1\nsnapshot\tlanguage=react\tdigest={digest}\ncomponent\tds.switch\tSwitch\n"
+        )
+    );
+}
+
+#[test]
+fn search_details_prints_top_result_detail_with_siblings() {
+    let (_root, wax_home, repo, digest) = remember_one_shot("search-details");
+    let output = run_wax(
+        &wax_home,
+        &repo,
+        &[
+            "search",
+            "card",
+            "--design-system",
+            "acme",
+            "--compact",
+            "--limit",
+            "1",
+            "--details",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!(
+            concat!(
+                "results=1\n",
+                "snapshot\tlanguage=react\tdigest={digest}\n",
+                "component\tds.card\tCard\n",
+                "detail\tds.card\n",
+                "package: @/ui/card\n",
+                "param size?: \"sm\" | \"md\"\n",
+                "sibling ds.card-title CardTitle: props: ComponentProps<\"div\"> (from react)\n",
+            ),
+            digest = digest
+        )
+    );
+}
+
+#[test]
+fn search_details_skips_queries_without_results() {
+    let (_root, wax_home, repo, _digest) = remember_one_shot("search-details-empty");
+    let output = run_wax(
+        &wax_home,
+        &repo,
+        &[
+            "search",
+            "unrelated-query-with-no-match",
+            "--design-system",
+            "acme",
+            "--compact",
+            "--details",
+        ],
+    );
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "results=0\n");
+}
+
+#[test]
+fn several_queries_and_details_require_compact() {
+    let (_root, wax_home, repo, _digest) = remember_one_shot("search-several-requires-compact");
+    let several = run_wax(
+        &wax_home,
+        &repo,
+        &["search", "card", "switch", "--design-system", "acme"],
+    );
+    assert!(!several.status.success());
+    assert!(
+        String::from_utf8_lossy(&several.stderr).contains("several queries require --compact"),
+        "stderr: {}",
+        String::from_utf8_lossy(&several.stderr)
+    );
+
+    let details = run_wax(
+        &wax_home,
+        &repo,
+        &["search", "card", "--design-system", "acme", "--details"],
+    );
+    assert_eq!(details.status.code(), Some(2));
+}

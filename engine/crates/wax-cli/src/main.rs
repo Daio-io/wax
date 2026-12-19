@@ -199,7 +199,8 @@ fn main() {
         Commands::Search(args) => run_search(
             SearchCommandOptions {
                 lookup: lookup_options_from_common(args.common),
-                query: args.query,
+                queries: args.queries,
+                details: args.details,
                 kind: args.kind.map(entry_kind_from_cli),
                 limit: args.limit,
                 compact: args.compact,

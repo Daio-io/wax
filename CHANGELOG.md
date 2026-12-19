@@ -31,6 +31,11 @@
 
 ### Added
 
+- `wax search --compact` accepts several queries in one call, and `--details`
+  prints each query's top result as compact detail from the same snapshot, so
+  agents can search and inspect components in one round trip. The `wax-search`
+  skill uses it by default.
+
 - `wax search`, `wax component`, and `wax token` default `--design-system` and
   `--language` from `WAX_DESIGN_SYSTEM` and `WAX_LANGUAGE`. Flags take
   precedence, and `wax scan` ignores the variables.
