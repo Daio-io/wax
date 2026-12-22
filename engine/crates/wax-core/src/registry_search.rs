@@ -18,8 +18,11 @@ const SCORE_EXACT: u16 = 0;
 const SCORE_PREFIX: u16 = 20;
 const SCORE_CONTAINS: u16 = 40;
 const SCORE_FUZZY_BASE: u16 = 60;
-const SCORE_DESCRIPTIVE: u16 = 100;
-const SCORE_DOCS: u16 = 120;
+const PRIORITY_NAME: u16 = 0;
+const PRIORITY_ALIAS: u16 = 1;
+const PRIORITY_SECONDARY: u16 = 2;
+const PRIORITY_DESCRIPTIVE: u16 = 100;
+const PRIORITY_DOCS: u16 = 120;
 
 /// Filters and bounds applied to an in-memory registry search.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -35,6 +38,8 @@ pub struct RegistrySearchOptions {
 /// Searches validated registry snapshots without performing I/O or pack execution.
 ///
 /// Results are ranked by match quality and then by stable snapshot and entry identity.
+/// Entries matching only some words of a multi-word query rank below every entry matching
+/// the whole query, ordered by how many words they match. One-character words are ignored.
 /// Separator-only or punctuation-only queries normalize to an empty identifier and succeed
 /// with an empty result set.
 ///
@@ -62,7 +67,7 @@ pub fn search_registry_entries(
         ));
     }
 
-    let normalized_query = Normalized::new(query);
+    let search_query = SearchQuery::new(query);
     let mut selected_snapshots = snapshots
         .iter()
         .filter(|snapshot| {
@@ -74,16 +79,16 @@ pub fn search_registry_entries(
         .collect::<Vec<_>>();
     selected_snapshots.sort_by(|left, right| snapshot_key(left).cmp(&snapshot_key(right)));
 
-    let results = if normalized_query.compact.is_empty() {
+    let results = if search_query.whole.compact.is_empty() {
         Vec::new()
     } else {
         let mut matches = Vec::new();
         for snapshot in &selected_snapshots {
             if options.kind != Some(RegistryEntryKind::Token) {
                 for component in &snapshot.document.components {
-                    if let Some(score) = component_score(component, &normalized_query) {
+                    if let Some(rank) = component_rank(component, &search_query) {
                         matches.push(RankedResult {
-                            score,
+                            rank,
                             result: component_result(snapshot, component),
                         });
                     }
@@ -91,9 +96,9 @@ pub fn search_registry_entries(
             }
             if options.kind != Some(RegistryEntryKind::Component) {
                 for token in &snapshot.document.tokens {
-                    if let Some(score) = token_score(token, &normalized_query) {
+                    if let Some(rank) = token_rank(token, &search_query) {
                         matches.push(RankedResult {
-                            score,
+                            rank,
                             result: token_result(snapshot, token),
                         });
                     }
@@ -102,8 +107,8 @@ pub fn search_registry_entries(
         }
 
         matches.sort_by(|left, right| {
-            left.score
-                .cmp(&right.score)
+            left.rank
+                .cmp(&right.rank)
                 .then_with(|| result_key(&left.result).cmp(&result_key(&right.result)))
         });
         matches
@@ -171,8 +176,19 @@ pub fn lookup_registry_entry(
 
 #[derive(Debug)]
 struct RankedResult {
-    score: u16,
+    rank: MatchRank,
     result: RegistrySearchResult,
+}
+
+/// Match quality, best first. Variant order keeps partial matches below whole-query matches.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum MatchRank {
+    WholeQuery(u16),
+    /// `unmatched` precedes `priority` so matching more words beats matching better fields.
+    Words {
+        unmatched: usize,
+        priority: usize,
+    },
 }
 
 #[derive(Debug)]
@@ -220,35 +236,40 @@ fn serialize_entry(entry: &impl Serialize) -> Result<Value, RegistryLookupError>
     })
 }
 
-fn component_score(component: &RegistryComponent, query: &Normalized) -> Option<u16> {
-    entry_score(
-        [&component.id, &component.symbol]
-            .into_iter()
-            .map(String::as_str),
-        aliases_and_tags(&component.aliases, component.metadata.as_ref()),
-        component.package.iter().map(String::as_str),
-        component.metadata.as_ref(),
-        component.details.as_ref(),
-        &component.extra,
-        query,
-    )
+fn component_rank(component: &RegistryComponent, query: &SearchQuery) -> Option<MatchRank> {
+    let names = [component.id.as_str(), component.symbol.as_str()];
+    let aliases = aliases_and_tags(&component.aliases, component.metadata.as_ref());
+    let fields = with_priority(PRIORITY_NAME, names)
+        .chain(with_priority(PRIORITY_ALIAS, aliases))
+        .chain(with_priority(
+            PRIORITY_SECONDARY,
+            component.package.as_deref(),
+        ))
+        .chain(descriptive_fields(
+            component.metadata.as_ref(),
+            component.details.as_ref(),
+            &component.extra,
+        ));
+    entry_rank(fields, query)
 }
 
-fn token_score(token: &RegistryToken, query: &Normalized) -> Option<u16> {
-    let category = token_category_name(token);
-    entry_score(
-        [&token.id, &token.key].into_iter().map(String::as_str),
-        aliases_and_tags(&token.aliases, token.metadata.as_ref()),
-        token
-            .value
-            .iter()
-            .map(String::as_str)
-            .chain(std::iter::once(category)),
-        token.metadata.as_ref(),
-        token.details.as_ref(),
-        &token.extra,
-        query,
-    )
+fn token_rank(token: &RegistryToken, query: &SearchQuery) -> Option<MatchRank> {
+    let names = [token.id.as_str(), token.key.as_str()];
+    let aliases = aliases_and_tags(&token.aliases, token.metadata.as_ref());
+    let value_and_category = token
+        .value
+        .as_deref()
+        .into_iter()
+        .chain(std::iter::once(token_category_name(token)));
+    let fields = with_priority(PRIORITY_NAME, names)
+        .chain(with_priority(PRIORITY_ALIAS, aliases))
+        .chain(with_priority(PRIORITY_SECONDARY, value_and_category))
+        .chain(descriptive_fields(
+            token.metadata.as_ref(),
+            token.details.as_ref(),
+            &token.extra,
+        ));
+    entry_rank(fields, query)
 }
 
 fn aliases_and_tags<'a>(
@@ -261,108 +282,101 @@ fn aliases_and_tags<'a>(
         .chain(metadata_tags(metadata).iter().map(String::as_str))
 }
 
-fn entry_score<'a>(
-    primary: impl Iterator<Item = &'a str>,
-    aliases_and_tags: impl Iterator<Item = &'a str>,
-    secondary: impl Iterator<Item = &'a str>,
-    metadata: Option<&RegistryMetadata>,
-    details: Option<&RegistryDetails>,
-    extra: &Map<String, Value>,
-    query: &Normalized,
-) -> Option<u16> {
-    let mut score = best_structured_score(primary, query, 0);
-    score = min_score(score, best_structured_score(aliases_and_tags, query, 1));
-    score = min_score(score, best_structured_score(secondary, query, 2));
-    min_score(score, descriptive_score(metadata, details, extra, query))
+fn with_priority<'a>(
+    priority: u16,
+    fields: impl IntoIterator<Item = &'a str>,
+) -> impl Iterator<Item = (u16, &'a str)> {
+    fields.into_iter().map(move |field| (priority, field))
 }
 
-fn best_structured_score<'a>(
-    fields: impl Iterator<Item = &'a str>,
-    query: &Normalized,
-    field_priority: u16,
-) -> Option<u16> {
-    fields
-        .filter_map(|field| match_score(field, query).map(|score| score + field_priority))
-        .min()
-}
-
-fn descriptive_score(
-    metadata: Option<&RegistryMetadata>,
-    details: Option<&RegistryDetails>,
-    extra: &Map<String, Value>,
-    query: &Normalized,
-) -> Option<u16> {
-    let metadata_score = metadata
-        .into_iter()
-        .flat_map(|metadata| metadata.description.iter().map(String::as_str))
-        .filter_map(|field| match_score(field, query))
-        .min()
-        .map(|score| SCORE_DESCRIPTIVE + score);
-    let summary_score = extra
-        .get("summary")
-        .and_then(Value::as_str)
-        .and_then(|summary| match_score(summary, query))
-        .map(|score| SCORE_DESCRIPTIVE + score);
-    let parameter_score = details
+/// Yields descriptive and documentation text, best priority first.
+fn descriptive_fields<'a>(
+    metadata: Option<&'a RegistryMetadata>,
+    details: Option<&'a RegistryDetails>,
+    extra: &'a Map<String, Value>,
+) -> impl Iterator<Item = (u16, &'a str)> {
+    let parameters = details
         .into_iter()
         .flat_map(|details| details.signature.iter())
-        .flat_map(|signature| signature.parameters.iter())
-        .flat_map(|parameter| {
-            std::iter::once(parameter.name.as_str())
-                .chain(parameter.type_text.iter().map(String::as_str))
-                .chain(parameter.package.iter().map(String::as_str))
-                .chain(
-                    parameter
-                        .type_kind
-                        .iter()
-                        .map(|kind| parameter_type_kind_name(*kind)),
-                )
-                .chain(parameter.allowed_values.iter().map(String::as_str))
-                .chain(parameter.default.iter().map(String::as_str))
-        })
-        .filter_map(|field| match_score(field, query))
-        .min()
-        .map(|score| SCORE_DESCRIPTIVE + score);
-    let documentation_score = details
+        .flat_map(|signature| signature.parameters.iter());
+    let parameter_facts = parameters.clone().flat_map(|parameter| {
+        std::iter::once(parameter.name.as_str())
+            .chain(parameter.type_text.as_deref())
+            .chain(parameter.package.as_deref())
+            .chain(parameter.type_kind.map(parameter_type_kind_name))
+            .chain(parameter.allowed_values.iter().map(String::as_str))
+            .chain(parameter.default.as_deref())
+    });
+    let descriptive = metadata
+        .and_then(|metadata| metadata.description.as_deref())
+        .into_iter()
+        .chain(extra.get("summary").and_then(Value::as_str))
+        .chain(parameter_facts);
+    let docs = details
         .and_then(|details| details.documentation.as_deref())
-        .and_then(|documentation| match_score(documentation, query))
-        .map(|score| SCORE_DOCS + score);
-    let parameter_description_score = details
         .into_iter()
-        .flat_map(|details| details.signature.iter())
-        .flat_map(|signature| signature.parameters.iter())
-        .flat_map(|parameter| parameter.description.iter())
-        .filter_map(|description| match_score(description, query))
-        .min()
-        .map(|score| SCORE_DOCS + score);
-    let best_practice_score = details
-        .into_iter()
-        .flat_map(|details| details.best_practices.iter())
-        .filter_map(|best_practice| match_score(&best_practice.description, query))
-        .min()
-        .map(|score| SCORE_DOCS + score);
-    let attachment_score = details
-        .into_iter()
-        .flat_map(|details| details.attachments.iter())
-        .filter_map(|attachment| match_score(&attachment.content, query))
-        .min()
-        .map(|score| SCORE_DOCS + score);
-    [
-        metadata_score,
-        summary_score,
-        parameter_score,
-        documentation_score,
-        parameter_description_score,
-        best_practice_score,
-        attachment_score,
-    ]
-    .into_iter()
-    .flatten()
-    .min()
+        .chain(parameters.filter_map(|parameter| parameter.description.as_deref()))
+        .chain(details.into_iter().flat_map(|details| {
+            details
+                .best_practices
+                .iter()
+                .map(|best_practice| best_practice.description.as_str())
+                .chain(
+                    details
+                        .attachments
+                        .iter()
+                        .map(|attachment| attachment.content.as_str()),
+                )
+        }));
+    with_priority(PRIORITY_DESCRIPTIVE, descriptive).chain(with_priority(PRIORITY_DOCS, docs))
 }
 
-fn match_score(field: &str, query: &Normalized) -> Option<u16> {
-    let field = Normalized::new(field);
+/// Ranks one entry, falling back to word matches when no field matches the whole query.
+///
+/// `fields` must yield the best priority first, so each word keeps its best field.
+fn entry_rank<'a>(
+    fields: impl Iterator<Item = (u16, &'a str)>,
+    query: &SearchQuery,
+) -> Option<MatchRank> {
+    let mut whole_score: Option<u16> = None;
+    let mut word_priorities: Vec<Option<u16>> = vec![None; query.words.len()];
+    for (priority, text) in fields {
+        let field = Normalized::new(text);
+        if let Some(score) = match_score(&field, &query.whole) {
+            let score = score + priority;
+            whole_score = Some(whole_score.map_or(score, |best| best.min(score)));
+        }
+        if whole_score.is_some() {
+            continue;
+        }
+        for (word, word_priority) in query.words.iter().zip(&mut word_priorities) {
+            if word_priority.is_none() && has_matching_word(&field, word) {
+                *word_priority = Some(priority);
+            }
+        }
+    }
+    if let Some(score) = whole_score {
+        return Some(MatchRank::WholeQuery(score));
+    }
+
+    let unmatched = word_priorities
+        .iter()
+        .filter(|priority| priority.is_none())
+        .count();
+    (unmatched < word_priorities.len()).then(|| MatchRank::Words {
+        unmatched,
+        priority: word_priorities.into_iter().flatten().map(usize::from).sum(),
+    })
+}
+
+fn has_matching_word(field: &Normalized, query_word: &str) -> bool {
+    field.spaced.split(' ').any(|field_word| {
+        field_word.starts_with(query_word)
+            || normalized_levenshtein(field_word, query_word) >= FUZZY_MATCH_THRESHOLD
+    })
+}
+
+fn match_score(field: &Normalized, query: &Normalized) -> Option<u16> {
     if field.compact.is_empty() {
         return None;
     }
@@ -488,14 +502,6 @@ fn token_category_name(token: &RegistryToken) -> &'static str {
     }
 }
 
-fn min_score(left: Option<u16>, right: Option<u16>) -> Option<u16> {
-    match (left, right) {
-        (Some(left), Some(right)) => Some(left.min(right)),
-        (Some(score), None) | (None, Some(score)) => Some(score),
-        (None, None) => None,
-    }
-}
-
 fn snapshot_key(snapshot: &RegistrySnapshot) -> (&str, &str, &str) {
     (
         &snapshot.reference.source,
@@ -551,6 +557,30 @@ fn levenshtein(left: &str, right: &str) -> usize {
         std::mem::swap(&mut previous, &mut current);
     }
     previous[right_len]
+}
+
+#[derive(Debug)]
+struct SearchQuery {
+    whole: Normalized,
+    /// Words to match individually; empty for single-word queries.
+    words: Vec<String>,
+}
+
+impl SearchQuery {
+    fn new(input: &str) -> Self {
+        let whole = Normalized::new(input);
+        let words = if whole.spaced.contains(' ') {
+            whole
+                .spaced
+                .split(' ')
+                .filter(|word| word.chars().nth(1).is_some())
+                .map(str::to_owned)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self { whole, words }
+    }
 }
 
 #[derive(Debug)]

@@ -567,3 +567,151 @@ fn search_scores_typed_detail_fields_not_nested_extra_keys() {
         );
     }
 }
+
+fn search_ids(components: serde_json::Value, query: &str) -> Vec<String> {
+    let snapshots = [snapshot(
+        "word-source",
+        "react",
+        registry(components, serde_json::json!([])),
+    )];
+    search_registry_entries(&snapshots, query, &Default::default())
+        .unwrap()
+        .results
+        .into_iter()
+        .map(|result| result.id)
+        .collect()
+}
+
+#[test]
+fn multi_word_query_finds_entries_matching_some_words() {
+    let components = serde_json::json!([
+        {"id": "ds.button", "symbol": "Button"},
+        {"id": "ds.empty", "symbol": "Empty"},
+        {"id": "ds.empty-content", "symbol": "EmptyContent"},
+        {"id": "ds.empty-description", "symbol": "EmptyDescription"}
+    ]);
+
+    assert_eq!(
+        search_ids(components, "empty state"),
+        ["ds.empty", "ds.empty-content", "ds.empty-description"]
+    );
+}
+
+#[test]
+fn entries_matching_more_query_words_rank_higher() {
+    let components = serde_json::json!([
+        {"id": "a-card", "symbol": "Card"},
+        {
+            "id": "b-heading",
+            "symbol": "Heading",
+            "details": {"status": "complete", "documentation": "Shows a title inside any card"}
+        },
+        {"id": "c-card-title", "symbol": "CardTitle"},
+        {"id": "d-title-for-card", "symbol": "TitleForCard"}
+    ]);
+
+    assert_eq!(
+        search_ids(components, "card title"),
+        ["c-card-title", "d-title-for-card", "b-heading", "a-card"]
+    );
+}
+
+#[test]
+fn query_words_can_match_different_fields_of_one_entry() {
+    let components = serde_json::json!([
+        {"id": "a-badge", "symbol": "Badge"},
+        {"id": "b-badge", "symbol": "Badge", "metadata": {"tags": ["color"]}}
+    ]);
+
+    assert_eq!(
+        search_ids(components, "badge color"),
+        ["b-badge", "a-badge"]
+    );
+}
+
+#[test]
+fn whole_query_match_in_docs_outranks_partial_name_match() {
+    let components = serde_json::json!([
+        {"id": "a-empty", "symbol": "Empty"},
+        {
+            "id": "z-placeholder",
+            "symbol": "Placeholder",
+            "details": {"status": "complete", "documentation": "Renders an empty state"}
+        }
+    ]);
+
+    assert_eq!(
+        search_ids(components, "empty state"),
+        ["z-placeholder", "a-empty"]
+    );
+}
+
+#[test]
+fn icon_button_query_prefers_icon_button_and_falls_back_to_button() {
+    let with_icon_button = serde_json::json!([
+        {"id": "ds.button", "symbol": "Button"},
+        {"id": "ds.icon-button", "symbol": "IconButton"}
+    ]);
+    let without_icon_button = serde_json::json!([
+        {"id": "ds.button", "symbol": "Button"},
+        {"id": "ds.card", "symbol": "Card"}
+    ]);
+
+    assert_eq!(
+        search_ids(with_icon_button, "icon button"),
+        ["ds.icon-button", "ds.button"]
+    );
+    assert_eq!(
+        search_ids(without_icon_button, "icon button"),
+        ["ds.button"]
+    );
+}
+
+#[test]
+fn single_word_query_keeps_whole_query_order() {
+    let components = serde_json::json!([
+        {"id": "a-described", "symbol": "Card", "metadata": {"description": "Wraps a button"}},
+        {"id": "b-contains", "symbol": "IconButton"},
+        {"id": "c-prefix", "symbol": "ButtonGroup"},
+        {"id": "d-exact", "symbol": "Button"},
+        {"id": "e-typo", "symbol": "Buton"},
+        {"id": "f-unrelated", "symbol": "Switch"}
+    ]);
+
+    assert_eq!(
+        search_ids(components, "button"),
+        ["d-exact", "c-prefix", "b-contains", "e-typo", "a-described"]
+    );
+}
+
+#[test]
+fn misspelled_word_in_multi_word_query_still_matches() {
+    let components = serde_json::json!([
+        {"id": "ds.button", "symbol": "Button"},
+        {"id": "ds.card", "symbol": "Card"}
+    ]);
+
+    assert_eq!(search_ids(components, "submit buton"), ["ds.button"]);
+}
+
+#[test]
+fn multi_word_query_without_matching_words_returns_no_results() {
+    let components = serde_json::json!([
+        {"id": "ds.button", "symbol": "Button"},
+        {"id": "ds.card", "symbol": "Card"}
+    ]);
+
+    assert!(search_ids(components, "date picker").is_empty());
+}
+
+#[test]
+fn one_letter_query_words_do_not_widen_results() {
+    let components = serde_json::json!([
+        {"id": "ds.accordion", "symbol": "Accordion"},
+        {"id": "ds.avatar", "symbol": "Avatar"},
+        {"id": "ds.button", "symbol": "Button"}
+    ]);
+
+    assert_eq!(search_ids(components.clone(), "a button"), ["ds.button"]);
+    assert!(search_ids(components, "a b").is_empty());
+}

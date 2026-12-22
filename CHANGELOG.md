@@ -29,6 +29,12 @@
 
 - **Adoption Metrics v2 / scan facts v4** — Legacy `adoption_coverage_ratio` and flat v1 count fields are replaced by grouped `counts` (`raw_invocations`, `definitions`, `adoption`, `registry`, `parent_scopes`, `invocation_origins`), `metrics.invocation_adoption_ratio`, `metrics.registry_resolution_ratio`, and merged `symbol_usage_summary[]`. Every `usage_sites[]` row now carries `callee_origin` and `resolution_evidence`, including observed package/module evidence for mismatches. Parser-backed packs emit local and unresolved UI invocations with optional parent-scope attribution.
 
+### Fixed
+
+- `wax search` matches multi-word queries word by word when an entry does not
+  match the whole query, so `"empty state"` finds `Empty`. Entries matching more
+  words rank higher, and all of them rank below whole-query matches.
+
 ### Added
 
 - `wax search --compact` accepts several queries in one call, and `--details`
