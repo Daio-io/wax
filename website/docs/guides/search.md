@@ -44,6 +44,10 @@ Wax uses the registry pinned in the app lockfile. Outside an app, pass
 `--design-system` with a remembered ID, local path, URL, or Git source.
 Keep the same source and language when you fetch details.
 
+A multi-word query also returns entries that match only some of its words, so
+`"empty state"` can find `Empty`. These rank below entries that match the whole
+query, and entries matching more words come first.
+
 `--offline` uses cached snapshots. An empty `results` array means no entries
 matched. Use `--compact` for a short text list or `--format json` for scripts.
 
