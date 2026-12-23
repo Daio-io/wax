@@ -142,6 +142,13 @@ for the individual props that it could not extract.
 `wax component --compact` displays inherited props as
 `param ...: React.ComponentProps<"div"> (from react)`.
 
+React discovery extracts props from types such as `Shape<typeof defs>` when
+`defs` is a constant object whose entries have a string-literal `type` field.
+Discovery uses the object shape regardless of the helper type's name. It can
+follow relative imports for objects, spreads, and enum value arrays within the
+discovery roots. Unresolved entries or spreads leave a gap alongside the
+extracted parameters.
+
 ### Token package identity
 
 Set a token's optional `package` to require import evidence. For React, use

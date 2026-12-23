@@ -203,7 +203,7 @@ fn property_name(property: &Prop) -> Option<String> {
     literal_property_name(key)
 }
 
-fn literal_property_name(key: &PropName) -> Option<String> {
+pub(super) fn literal_property_name(key: &PropName) -> Option<String> {
     let name = match key {
         PropName::Ident(ident) => ident.sym.to_string(),
         PropName::Str(value) => value.value.to_string_lossy().into_owned(),
@@ -213,7 +213,7 @@ fn literal_property_name(key: &PropName) -> Option<String> {
     (!name.trim().is_empty()).then_some(name)
 }
 
-fn object_property<'a>(object: &'a ObjectLit, name: &str) -> Option<&'a Expr> {
+pub(super) fn object_property<'a>(object: &'a ObjectLit, name: &str) -> Option<&'a Expr> {
     for entry in object.props.iter().rev() {
         let Some(property) = entry.as_prop() else {
             // A later spread may replace any property before it.
