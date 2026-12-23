@@ -35,9 +35,16 @@ use crate::public_exports::{
 use crate::swc_parse::ParsedReactModule;
 use crate::tailwind_theme::discover_theme_tokens;
 
+mod definition_objects;
 mod variants;
 
+use definition_objects::DefinitionObjects;
 use variants::{VariantDefinitions, collect_variant_definitions, variant_facts};
+
+struct PropsSources<'a, 'b> {
+    variants: VariantDefinitions,
+    definitions: &'a DefinitionObjects<'b>,
+}
 
 #[derive(Debug)]
 struct PropsDefinition {
@@ -157,6 +164,7 @@ pub fn discover_registry_details(
         }
     }
     let sources = DiscoverySources::new(&parsed_files, &damaged_paths);
+    let definitions = DefinitionObjects::new(&parsed_files, &known_files);
     let declarations = parsed_files
         .iter()
         .filter(|file| {
@@ -185,6 +193,7 @@ pub fn discover_registry_details(
                         &imports,
                         &enum_values,
                         &sources.callees(file),
+                        &definitions,
                     ),
                 },
             )
@@ -253,9 +262,13 @@ fn component_declarations(
     imports: &ImportPackages,
     enum_values: &EnumValues,
     wrapper_callees: &ReactWrapperCallees<'_>,
+    definitions: &DefinitionObjects<'_>,
 ) -> BTreeMap<String, ComponentDeclaration> {
-    let variants = collect_variant_definitions(parsed);
-    let props = collect_props_definitions(parsed, imports, enum_values, &variants);
+    let sources = PropsSources {
+        variants: collect_variant_definitions(parsed),
+        definitions,
+    };
+    let props = collect_props_definitions(parsed, imports, enum_values, &sources);
     let ambient = is_declaration_file(&parsed.file);
     let locals = local_component_impls(parsed, wrapper_callees);
     let named_exports = local_named_value_exports(&parsed.module.body);
@@ -272,7 +285,7 @@ fn component_declarations(
                     &props,
                     imports,
                     enum_values,
-                    &variants,
+                    &sources,
                 ),
             },
         );
@@ -726,7 +739,7 @@ fn collect_imports(
             .is_some_and(|path| roots.iter().any(|root| path.starts_with(root)));
         let target = relative_path
             .as_deref()
-            .and_then(|path| resolve_enum_module(path, known_files));
+            .and_then(|path| resolve_registry_module(path, known_files));
         let damaged = target
             .as_ref()
             .is_some_and(|path| damaged_modules.contains(path));
@@ -864,7 +877,7 @@ fn collect_exported_enum_values(
                 continue;
             };
             let Some(target) = relative_module_path(&parsed.file, &source.value.to_string_lossy())
-                .and_then(|path| resolve_enum_module(&path, known_files))
+                .and_then(|path| resolve_registry_module(&path, known_files))
             else {
                 continue;
             };
@@ -889,7 +902,7 @@ fn collect_exported_enum_values(
     exported
 }
 
-fn resolve_enum_module(path: &Path, known_files: &BTreeSet<PathBuf>) -> Option<PathBuf> {
+fn resolve_registry_module(path: &Path, known_files: &BTreeSet<PathBuf>) -> Option<PathBuf> {
     if let Some(extension) = path.extension().and_then(|extension| extension.to_str()) {
         let substituted_extensions = match extension {
             "js" => Some(["ts", "tsx", "d.ts"].as_slice()),
@@ -909,12 +922,41 @@ fn resolve_enum_module(path: &Path, known_files: &BTreeSet<PathBuf>) -> Option<P
     resolve_path_candidates(path, known_files, &[".d.ts", ".ts", ".tsx", ".js", ".jsx"])
 }
 
+fn definition_type(
+    parsed: &ParsedReactModule,
+    ty: &TsType,
+    imports: &ImportPackages,
+    definitions: &DefinitionObjects<'_>,
+) -> Option<PropsDefinition> {
+    let TsType::TsTypeRef(reference) = unparenthesized_type(ty) else {
+        return None;
+    };
+    let ident = definition_objects::definition_reference(reference.type_params.as_deref())?;
+    definitions.evaluate(parsed, ident).or_else(|| {
+        react_base_reference(imports, ty)
+            .is_none()
+            .then(|| definitions.unresolved_import(parsed, ident))
+            .flatten()
+    })
+}
+
 fn collect_props_definitions(
     parsed: &ParsedReactModule,
     imports: &ImportPackages,
     enum_values: &EnumValues,
-    variants: &VariantDefinitions,
+    sources: &PropsSources<'_, '_>,
 ) -> HashMap<Id, PropsDefinition> {
+    let definition_aliases: HashMap<_, _> = module_declarations(parsed)
+        .filter_map(|decl| {
+            let Decl::TsTypeAlias(alias) = decl else {
+                return None;
+            };
+            Some((
+                alias.id.to_id(),
+                definition_type(parsed, &alias.type_ann, imports, sources.definitions)?,
+            ))
+        })
+        .collect();
     let mut props = HashMap::new();
     let mut aliases = BTreeMap::new();
     for decl in module_declarations(parsed) {
@@ -935,13 +977,47 @@ fn collect_props_definitions(
             _ => continue,
         };
         let mut parameters = parameters_from_members(parsed, members, imports, enum_values);
+        let own_parameter_count = parameters.len();
+        let mut gaps = Vec::new();
         let mut inherited = false;
         for base in bases {
             let name = react_export_for_expr(imports, base.expr.as_ref());
             if name.is_some_and(|name| native_react_base(name, base.type_args.as_deref())) {
                 parameters.push(inherited_parameter(parsed, base.span, "react"));
+                continue;
+            }
+            let evaluated = definition_objects::definition_reference(base.type_args.as_deref())
+                .and_then(|ident| {
+                    sources.definitions.evaluate(parsed, ident).or_else(|| {
+                        name.is_none()
+                            .then(|| sources.definitions.unresolved_import(parsed, ident))
+                            .flatten()
+                    })
+                });
+            let definition = evaluated.as_ref().or_else(|| match base.expr.as_ref() {
+                Expr::Ident(ident) if base.type_args.is_none() => {
+                    definition_aliases.get(&ident.to_id())
+                }
+                _ => None,
+            });
+            if let Some(definition) = definition {
+                gaps.extend(definition.gaps.iter().cloned());
+                for parameter in &definition.parameters {
+                    if !parameters
+                        .iter()
+                        .any(|existing| existing.name == parameter.name)
+                    {
+                        parameters.push(parameter.clone());
+                    }
+                }
             } else {
                 inherited = true;
+            }
+        }
+        if inherited {
+            for parameter in &mut parameters[..own_parameter_count] {
+                parameter.type_kind = None;
+                parameter.allowed_values.clear();
             }
         }
         props.insert(
@@ -949,10 +1025,11 @@ fn collect_props_definitions(
             PropsDefinition {
                 parameters,
                 inherited,
-                gaps: Vec::new(),
+                gaps,
             },
         );
     }
+    props.extend(definition_aliases);
 
     let alias_ids: Vec<_> = aliases.keys().cloned().collect();
     for id in alias_ids {
@@ -960,7 +1037,7 @@ fn collect_props_definitions(
         while let Some((id, definition)) = pending.pop() {
             if let Some(ty) = definition {
                 let (parameters, gaps) =
-                    intersection_facts(parsed, ty, &props, imports, enum_values, variants);
+                    intersection_facts(parsed, ty, &props, imports, enum_values, sources);
                 props.insert(
                     id,
                     PropsDefinition {
@@ -1106,7 +1183,7 @@ fn component_details(
     props: &HashMap<Id, PropsDefinition>,
     imports: &ImportPackages,
     enum_values: &EnumValues,
-    variants: &VariantDefinitions,
+    sources: &PropsSources<'_, '_>,
 ) -> RegistryDetails {
     let ComponentImpl {
         signature_span,
@@ -1120,7 +1197,7 @@ fn component_details(
         props,
         imports,
         enum_values,
-        variants,
+        sources,
     );
     let type_text = signature_span
         .and_then(|span| parsed.source_slice_from_span(span))
@@ -1196,7 +1273,7 @@ fn signature_facts(
     props: &HashMap<Id, PropsDefinition>,
     imports: &ImportPackages,
     enum_values: &EnumValues,
-    variants: &VariantDefinitions,
+    sources: &PropsSources<'_, '_>,
 ) -> (
     Option<String>,
     Vec<RegistryParameter>,
@@ -1212,6 +1289,9 @@ fn signature_facts(
     let type_text = parsed
         .source_slice_from_span(props_type.span())
         .map(|text| text.trim().to_owned());
+    if let Some(definition) = definition_type(parsed, props_type, imports, sources.definitions) {
+        return (type_text, definition.parameters, definition.gaps);
+    }
     let ident = match props_type {
         TsType::TsTypeLit(literal) => {
             return (
@@ -1222,7 +1302,7 @@ fn signature_facts(
         }
         ty if intersection_members(ty).is_some() => {
             let (parameters, gaps) =
-                intersection_facts(parsed, ty, props, imports, enum_values, variants);
+                intersection_facts(parsed, ty, props, imports, enum_values, sources);
             return (type_text, parameters, gaps);
         }
         TsType::TsTypeRef(reference) => match &reference.type_name {
@@ -1274,18 +1354,13 @@ fn local_props_facts(
     type_name: &str,
     definition: &PropsDefinition,
 ) -> (Vec<RegistryParameter>, Vec<RegistryFieldGap>) {
-    let mut parameters = definition.parameters.clone();
     let mut gaps = definition.gaps.clone();
     if definition.inherited {
-        for parameter in &mut parameters {
-            parameter.type_kind = None;
-            parameter.allowed_values.clear();
-        }
         gaps.push(parameter_gap(format!(
             "props type `{type_name}` inherits fields that require type resolution"
         )));
     }
-    (parameters, gaps)
+    (definition.parameters.clone(), gaps)
 }
 
 fn unparenthesized_type(mut ty: &TsType) -> &TsType {
@@ -1444,7 +1519,7 @@ fn intersection_facts(
     props: &HashMap<Id, PropsDefinition>,
     imports: &ImportPackages,
     enum_values: &EnumValues,
-    variants: &VariantDefinitions,
+    sources: &PropsSources<'_, '_>,
 ) -> (Vec<RegistryParameter>, Vec<RegistryFieldGap>) {
     let mut parameters: Vec<RegistryParameter> = Vec::new();
     let mut gaps = Vec::new();
@@ -1454,11 +1529,15 @@ fn intersection_facts(
                 parameters_from_members(parsed, &literal.members, imports, enum_values),
                 Vec::new(),
             )
+        } else if let Some(definition) =
+            definition_type(parsed, member, imports, sources.definitions)
+        {
+            (definition.parameters, definition.gaps)
         } else if let Some(id) = imported_type_id(member)
             && let Some(definition) = props.get(&id)
         {
             local_props_facts(&id.0, definition)
-        } else if let Some(facts) = variant_facts(member, variants) {
+        } else if let Some(facts) = variant_facts(member, &sources.variants) {
             (facts.parameters.clone(), facts.gaps.clone())
         } else {
             let base = react_base_reference(imports, member);
