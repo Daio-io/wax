@@ -21,6 +21,8 @@ Release and install surfaces live outside `engine/` and are still part of the pr
 - `packages/cli/` for the optional `@waxhq/wax` npm wrapper.
 - `website/` for the Docusaurus documentation site.
 
+The manual agent lookup benchmark lives in `benchmarks/agent-lookup/`. Run it only when asked, following its [SKILL.md](benchmarks/agent-lookup/SKILL.md); never commit `benchmarks/agent-lookup/.cache/`.
+
 Keep generated scan output out of git, especially `.wax/` and global `~/.wax/` state.
 
 ## Verification
@@ -49,6 +51,12 @@ For release/install changes, run the relevant script or workflow-adjacent checks
 ```bash
 scripts/test-generate-pack-index.sh
 scripts/install.sh --help
+```
+
+For benchmark harness changes, run:
+
+```bash
+node --test benchmarks/agent-lookup/test/
 ```
 
 For documentation-only changes, inspect the rendered Markdown when practical and ensure links point to current files.
