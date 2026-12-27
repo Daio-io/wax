@@ -991,6 +991,7 @@ fn search_to_detail_preserves_snapshot_after_refresh() {
             &component_id,
             "--design-system",
             "acme",
+            "--offline",
             "--snapshot",
             &digest,
             "--format",
@@ -1007,6 +1008,7 @@ fn search_to_detail_preserves_snapshot_after_refresh() {
     assert!(detail_validator().is_valid(&component_value));
     assert_eq!(component_value["snapshot"]["digest"], digest);
     assert_eq!(component_value["snapshot"]["source"], source);
+    assert_eq!(component_value["snapshot"]["language"], "react");
     assert_eq!(component_value["entry"]["symbol"], "Button");
     assert!(
         component_value["entry"].get("package_version").is_none(),
@@ -1021,6 +1023,7 @@ fn search_to_detail_preserves_snapshot_after_refresh() {
             &token_id,
             "--design-system",
             "acme",
+            "--offline",
             "--snapshot",
             &token_digest,
             "--format",
@@ -1908,4 +1911,109 @@ fn several_queries_and_details_require_compact() {
         &["search", "card", "--design-system", "acme", "--details"],
     );
     assert_eq!(details.status.code(), Some(2));
+}
+
+#[test]
+fn detail_rejects_foreign_snapshot_digest_online_and_offline() {
+    let root = TestDir::new("detail-foreign-digest");
+    let wax_home = root.path.join("wax-home");
+    let alpha = fixture_registry();
+    write_registry(&root.path.join("alpha.json"), alpha);
+    write_registry(
+        &root.path.join("bravo.json"),
+        &alpha.replace("\"Button\"", "\"Bravo\""),
+    );
+    for source in ["./alpha.json", "./bravo.json"] {
+        let search = run_wax(
+            &wax_home,
+            &root.path,
+            &[
+                "search",
+                "button",
+                "--design-system",
+                source,
+                "--format",
+                "json",
+            ],
+        );
+        assert!(search.status.success(), "{search:?}");
+    }
+
+    let digest = sha256_hex(alpha.as_bytes());
+    for (kind, id) in [("component", "ds.button"), ("token", "color.primary")] {
+        for offline in [false, true] {
+            let mut args = vec![
+                kind,
+                id,
+                "--design-system",
+                "./bravo.json",
+                "--snapshot",
+                &digest,
+                "--format",
+                "json",
+            ];
+            if offline {
+                args.push("--offline");
+            }
+            let output = run_wax(&wax_home, &root.path, &args);
+            assert!(
+                !output.status.success(),
+                "{kind}, offline={offline}: {output:?}"
+            );
+            let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert!(error_validator().is_valid(&response), "{response}");
+            assert_eq!(response["code"], "snapshot_mismatch");
+            assert!(response.get("entry").is_none());
+        }
+    }
+}
+
+#[test]
+fn detail_accepts_identical_bytes_under_each_recorded_source() {
+    let root = TestDir::new("detail-shared-bytes");
+    let wax_home = root.path.join("wax-home");
+    let bytes = fixture_registry();
+    let digest = sha256_hex(bytes.as_bytes());
+    for filename in ["alpha.json", "bravo.json"] {
+        let path = root.path.join(filename);
+        write_registry(&path, bytes);
+        let selector = format!("./{filename}");
+        let search = run_wax(
+            &wax_home,
+            &root.path,
+            &[
+                "search",
+                "button",
+                "--design-system",
+                &selector,
+                "--format",
+                "json",
+            ],
+        );
+        assert!(search.status.success(), "{search:?}");
+
+        fs::remove_file(&path).unwrap();
+        let detail = run_wax(
+            &wax_home,
+            &root.path,
+            &[
+                "component",
+                "ds.button",
+                "--design-system",
+                &selector,
+                "--snapshot",
+                &digest,
+                "--offline",
+                "--format",
+                "json",
+            ],
+        );
+        assert!(detail.status.success(), "{detail:?}");
+        let response: Value = serde_json::from_slice(&detail.stdout).unwrap();
+        assert_eq!(
+            response["snapshot"]["source"],
+            format!("file:{}", path.display())
+        );
+        assert_eq!(response["entry"]["symbol"], "Button");
+    }
 }

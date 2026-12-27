@@ -1021,3 +1021,102 @@ fn expected_snapshot_mismatch_does_not_advance_selection() {
         "locked-snapshot miss must not rewrite the selected record"
     );
 }
+
+#[test]
+fn digest_lookup_retains_full_git_reference_after_refresh() {
+    use wax_core::paths::WaxHome;
+    use wax_core::registry_lookup::{RegistryLookupOptions, resolve_lookup_snapshots_by_digest};
+
+    let fixture = GitFixture::new();
+    let home = WaxHome::new(fixture._root.0.join("wax-home"));
+    let cache = RegistryCache::open(home.registry_cache_dir());
+    let url = fixture.remote.display().to_string();
+    let source = RegistrySourceSpec::Git {
+        url: url.clone(),
+        tag: Some("v1".into()),
+        subdir: None,
+        language: language("react"),
+    };
+    let first = cache
+        .resolve(&source, &RegistryReadPolicy::default())
+        .unwrap();
+    fixture.publish_second();
+    fixture.move_tag_to_head("v1");
+    let current = cache.refresh(&source).unwrap();
+    let options = RegistryLookupOptions {
+        repo_root: fixture._root.0.clone(),
+        selector: Some(format!("git+{url}")),
+        language: Some(language("react")),
+        tag: Some("v1".into()),
+        snapshot: None,
+        offline: true,
+        state_path: Some(home.state_file()),
+    };
+    std::fs::remove_dir_all(&fixture.remote).unwrap();
+    assert!(cache.refresh(&source).is_err());
+
+    let cache = RegistryCache::open(home.registry_cache_dir());
+    let old = resolve_lookup_snapshots_by_digest(&options, &first[0].reference.digest).unwrap();
+    assert_eq!(old, first);
+    assert_eq!(
+        cache
+            .resolve(
+                &source,
+                &RegistryReadPolicy {
+                    offline: true,
+                    expected_snapshot: None
+                }
+            )
+            .unwrap(),
+        current
+    );
+}
+
+#[test]
+fn digest_lookup_rejects_history_with_two_distinct_git_commits() {
+    use wax_contract::RegistryLookupErrorCode;
+    use wax_core::paths::WaxHome;
+    use wax_core::registry_lookup::{RegistryLookupOptions, resolve_lookup_snapshots_by_digest};
+
+    let fixture = GitFixture::new();
+    let home = WaxHome::new(fixture._root.0.join("wax-home"));
+    let cache = RegistryCache::open(home.registry_cache_dir());
+    let url = fixture.remote.display().to_string();
+    let source = RegistrySourceSpec::Git {
+        url: url.clone(),
+        tag: Some("v1".into()),
+        subdir: None,
+        language: language("react"),
+    };
+    let first = cache
+        .resolve(&source, &RegistryReadPolicy::default())
+        .unwrap();
+
+    git(
+        &["commit", "--allow-empty", "-qm", "same registry bytes"],
+        &fixture.work,
+    );
+    fixture.move_tag_to_head("v1");
+    let second = cache.refresh(&source).unwrap();
+    assert_eq!(first[0].reference.digest, second[0].reference.digest);
+    assert_ne!(
+        first[0].reference.git_commit,
+        second[0].reference.git_commit
+    );
+    fixture.publish_second();
+    fixture.move_tag_to_head("v1");
+    cache.refresh(&source).unwrap();
+
+    let options = RegistryLookupOptions {
+        repo_root: fixture._root.0.clone(),
+        selector: Some(format!("git+{url}")),
+        language: Some(language("react")),
+        tag: Some("v1".into()),
+        snapshot: None,
+        offline: true,
+        state_path: Some(home.state_file()),
+    };
+    let error =
+        resolve_lookup_snapshots_by_digest(&options, &first[0].reference.digest).unwrap_err();
+    assert_eq!(error.code, RegistryLookupErrorCode::SnapshotMismatch);
+}

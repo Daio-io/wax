@@ -19,7 +19,9 @@ remain safe when publisher-authored documentation contains arbitrary text.
    exact, lossless entry from the selected immutable snapshot.
 2. **Snapshot-pinned handoff.** Consumers carry the result id and digest into
    `wax component` or `wax token`. Cached historical content keeps that detail
-   stable after a remembered source refresh.
+   stable after a remembered source refresh. Detail verifies the digest against
+   the selected source’s recorded references or independently reproduced bytes.
+   A cached blob alone does not establish which source supplied it.
 3. **Source-backed selection.** The CLI supports configured app locks,
    remembered systems, paths, HTTP URLs, Git tags or commits, and offline cache
    resolution with typed failures.

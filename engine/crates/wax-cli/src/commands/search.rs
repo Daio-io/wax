@@ -2,7 +2,6 @@
 
 use super::wax_home::resolve_wax_home;
 use serde::Serialize;
-use serde_json::Map;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use thiserror::Error;
@@ -11,7 +10,9 @@ use wax_contract::{
     RegistryLookupError, RegistryLookupErrorCode, RegistrySearchResponse, RegistrySnapshotRef,
 };
 use wax_core::paths::{PathsError, WaxHome};
-use wax_core::registry_lookup::{RegistryLookupOptions, resolve_lookup_snapshots};
+use wax_core::registry_lookup::{
+    RegistryLookupOptions, resolve_lookup_snapshots, resolve_lookup_snapshots_by_digest,
+};
 use wax_core::registry_search::{
     RegistrySearchOptions, lookup_registry_entry, search_registry_entries,
 };
@@ -214,129 +215,10 @@ fn resolve_snapshots(
         state_path: Some(state_path),
     };
 
-    if options
-        .design_system
-        .as_deref()
-        .is_some_and(|s| s.starts_with("public:"))
-    {
-        return Ok(wax_core::registry_lookup::resolve_public_lookup_snapshots(
-            &base,
-            snapshot_digest,
-        )?);
-    }
-
-    let Some(digest) = snapshot_digest else {
-        return Ok(resolve_lookup_snapshots(&base)?);
-    };
-
-    let current = resolve_lookup_snapshots(&base)?;
-    let matching = current
-        .iter()
-        .filter(|snapshot| snapshot.reference.digest == digest)
-        .cloned()
-        .collect::<Vec<_>>();
-    if !matching.is_empty() {
-        return Ok(matching);
-    }
-
-    if current.is_empty() {
-        return Err(RegistryLookupError::new(
-            RegistryLookupErrorCode::SnapshotMismatch,
-            format!("requested snapshot digest `{digest}` was not found in the selected sources"),
-        )
-        .into());
-    }
-
-    // Digest is absent from the refreshed selection. Probe each selected source
-    // identity so multi-language / multi-source selections do not pin `current[0]`.
-    // Prefer offline cache hits first (search-to-detail after refresh), then allow
-    // online reproduction when the caller did not request `--offline`.
-    let offline_modes: &[bool] = if base.offline {
-        &[true]
-    } else {
-        &[true, false]
-    };
-    let mut last_error = None;
-    for &offline in offline_modes {
-        let mut recovered = Vec::new();
-        for template in &current {
-            if options
-                .language
-                .as_ref()
-                .is_some_and(|language| language != &template.reference.language)
-            {
-                continue;
-            }
-            let expected = RegistrySnapshotRef {
-                source: template.reference.source.clone(),
-                language: template.reference.language.clone(),
-                digest: digest.to_owned(),
-                system_id: template.reference.system_id.clone(),
-                // Historical blob reads do not require the current selection's commit.
-                git_commit: None,
-                extra: Map::new(),
-            };
-            match resolve_lookup_snapshots(&RegistryLookupOptions {
-                snapshot: Some(expected),
-                offline,
-                ..base.clone()
-            }) {
-                Ok(snapshots) if snapshots.iter().all(snapshot_language_matches_document) => {
-                    recovered.push(snapshots);
-                }
-                Ok(_) => {}
-                Err(error)
-                    if matches!(
-                        error.code,
-                        RegistryLookupErrorCode::SnapshotMismatch
-                            | RegistryLookupErrorCode::LockedSnapshotUnavailable
-                            | RegistryLookupErrorCode::OfflineCacheMiss
-                    ) =>
-                {
-                    last_error = Some(error);
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-        match recovered.len() {
-            1 => return Ok(recovered.remove(0)),
-            0 => {}
-            _ => {
-                return Err(RegistryLookupError::new(
-                    RegistryLookupErrorCode::SnapshotMismatch,
-                    format!(
-                        "requested snapshot digest `{digest}` matched multiple selected sources"
-                    ),
-                )
-                .into());
-            }
-        }
-    }
-
-    Err(last_error
-        .unwrap_or_else(|| {
-            RegistryLookupError::new(
-                RegistryLookupErrorCode::SnapshotMismatch,
-                format!(
-                    "requested snapshot digest `{digest}` was not found in the selected sources"
-                ),
-            )
-        })
-        .into())
-}
-
-fn snapshot_language_matches_document(
-    snapshot: &wax_core::registry_cache::RegistrySnapshot,
-) -> bool {
-    match snapshot
-        .document
-        .extra
-        .get("language")
-        .and_then(|value| value.as_str())
-    {
-        Some(language) => language == snapshot.reference.language.as_str(),
-        None => true,
-    }
+    Ok(match snapshot_digest {
+        Some(digest) => resolve_lookup_snapshots_by_digest(&base, digest)?,
+        None => resolve_lookup_snapshots(&base)?,
+    })
 }
 
 fn write_search_output(
