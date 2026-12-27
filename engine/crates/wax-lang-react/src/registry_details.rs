@@ -17,7 +17,8 @@ use wax_contract::{
     RegistryParameterTypeKind, RegistrySignature, RegistrySourceEvidence,
 };
 use wax_lang_api::{
-    DiscoverRegistryRequest, DiscoverRegistryResult, discover::DISCOVERED_REACT_DEFAULT_IMPORTS,
+    DiscoverRegistryRequest, DiscoverRegistryResult,
+    discover::{DISCOVERED_REACT_DEFAULT_IMPORTS, doc_tag_suffix},
 };
 
 use crate::component_detect::{LocalValue, module_export_name, simple_binding_ident};
@@ -1725,7 +1726,7 @@ fn parse_jsdoc(text: &str) -> JsDoc {
             if !line.is_empty() {
                 description.push(line);
             }
-        } else if let Some(message) = line.strip_prefix("@deprecated") {
+        } else if let Some(message) = doc_tag_suffix(line, "@deprecated") {
             block = Block::Ignored;
             deprecation = Some(RegistryDeprecation {
                 message: non_empty(message.trim()),
@@ -1733,7 +1734,7 @@ fn parse_jsdoc(text: &str) -> JsDoc {
                 replaced_by: None,
                 extra: Map::new(),
             });
-        } else if let Some(first_line) = line.strip_prefix("@example") {
+        } else if let Some(first_line) = doc_tag_suffix(line, "@example") {
             let first_line = first_line.trim();
             block = if first_line.starts_with("```") {
                 Block::ExampleFence
@@ -1743,7 +1744,7 @@ fn parse_jsdoc(text: &str) -> JsDoc {
                 }
                 Block::Example
             };
-        } else if let Some(guidance) = line.strip_prefix("@guidance") {
+        } else if let Some(guidance) = doc_tag_suffix(line, "@guidance") {
             block = Block::Guidance;
             let guidance = guidance.trim();
             best_practices.push(RegistryBestPractice {

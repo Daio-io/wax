@@ -10,6 +10,7 @@ import SwiftUI
 /// Example:
 /// ```swift
 /// RichButton(tone: .quiet, disabled: false)
+/// - Guidance: Example-only guidance.
 /// ```
 @available(*, deprecated, message: "Use ActionButton instead.")
 public struct RichButton: View {

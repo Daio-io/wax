@@ -20,6 +20,9 @@ export interface ButtonProps {
  * @guidance Prefer
  *   touch-first controls.
  * @guidance Keep labels concise.
+ * @guidanceExtra Example-only guidance.
+ * @deprecatedSince 4.0
+ * @exampleExtra <Ignore />
  */
 export function RichButton({ tone = "strong", disabled }: ButtonProps) {
   return <button data-tone={tone} disabled={disabled} />;

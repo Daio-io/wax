@@ -175,6 +175,8 @@
   also extracts values from same-file literal-union aliases and TypeScript enums.
 - Join wrapped JSDoc `@guidance`, skip continuation lines on ignored tags, and
   strip code fences from `@example` attachments during registry discovery.
+- Ignore JSDoc lookalike tags such as `@guidanceExtra`, `@deprecatedSince`,
+  and `@exampleExtra` during registry discovery.
 - Read discovery sources by their full path when a root is outside the parse
   root prefix, instead of falling back to the bare file name.
 
@@ -188,6 +190,8 @@
   parameter without a default, such as `action: @escaping () -> Void`, is now
   reported as required with no `default`.
 - Include body text after a closed `Example:` fence in registry documentation.
+- Keep DocC directives inside fenced examples as literal attachment text and
+  confine unterminated example fences to their own documentation comments.
 
 ### wax-core
 

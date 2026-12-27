@@ -66,8 +66,8 @@ fn discover_registry_details_extracts_direct_component_api_facts() {
             "status": "complete",
             "source_evidence": {
                 "path": "design-system/src/main/kotlin/Rich.kt",
-                "start_line": 23,
-                "end_line": 31
+                "start_line": 26,
+                "end_line": 34
             },
             "documentation": "A button used for important actions.",
             "signature": {
@@ -390,7 +390,7 @@ fun Button(variant: Variant) {}
 }
 
 #[test]
-fn discover_registry_details_ignores_unknown_kdoc_parameter() -> io::Result<()> {
+fn discover_registry_details_ignores_unknown_kdoc_tags_and_parameters() -> io::Result<()> {
     let tempdir = tempfile::tempdir()?;
     let src = tempdir.path().join("src");
     fs::create_dir_all(&src)?;
@@ -409,6 +409,13 @@ import androidx.compose.runtime.Composable
  *   Duplicate continuation is ignored too.
  * @guidance
  * @guidanceNote This is a different tag and must be ignored.
+ * @paramExtra label Not a parameter description.
+ * @deprecatedSince 4.0
+ * @exampleExtra Ignore this example.
+ * Ignore this continuation too.
+ * ```kotlin
+ * DocumentedButton("Save")
+ * ```
  */
 @Composable
 fun DocumentedButton(label: String) {}
@@ -452,6 +459,8 @@ fun DocumentedButton(label: String) {}
         Some("A documented button.")
     );
     assert!(details.best_practices.is_empty());
+    assert!(details.deprecation.is_none());
+    assert_eq!(details.attachments[0].content, "DocumentedButton(\"Save\")");
     Ok(())
 }
 

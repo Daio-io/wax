@@ -134,6 +134,15 @@ pub fn swift_module_from_source_path(file_path: &std::path::Path) -> Option<Stri
     None
 }
 
+/// Returns the borrowed suffix after an exact documentation tag.
+///
+/// The tag must start the line and be followed by whitespace or the end of the line.
+/// Any leading whitespace in the suffix is preserved.
+pub fn doc_tag_suffix<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
+    let suffix = line.strip_prefix(tag)?;
+    (suffix.is_empty() || suffix.starts_with(char::is_whitespace)).then_some(suffix)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

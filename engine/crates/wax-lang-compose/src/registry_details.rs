@@ -9,7 +9,7 @@ use wax_contract::{
     RegistryDocument, RegistryExtractionStatus, RegistryFieldGap, RegistryParameter,
     RegistryParameterTypeKind, RegistrySignature, RegistrySourceEvidence, RegistrySourceKind,
 };
-use wax_lang_api::{DiscoverRegistryRequest, DiscoverRegistryResult};
+use wax_lang_api::{DiscoverRegistryRequest, DiscoverRegistryResult, discover::doc_tag_suffix};
 
 use crate::discover::{
     ComposeDiscoverError, ParsedKotlinSourceFile, collect_and_parse_kotlin_sources,
@@ -792,7 +792,7 @@ fn parse_kdoc(text: &str) -> KDoc {
             if matches!(block, Block::Guidance | Block::Ignored) {
                 block = Block::Body;
             }
-        } else if let Some(message) = kdoc_tag_value(line, "@deprecated") {
+        } else if let Some(message) = doc_tag_suffix(line, "@deprecated") {
             block = Block::Ignored;
             deprecation = Some(RegistryDeprecation {
                 message: non_empty(message.trim()),
@@ -800,7 +800,7 @@ fn parse_kdoc(text: &str) -> KDoc {
                 replaced_by: None,
                 extra: Map::new(),
             });
-        } else if let Some(parameter) = kdoc_tag_value(line, "@param") {
+        } else if let Some(parameter) = doc_tag_suffix(line, "@param") {
             let parameter = parameter.trim();
             let (name, text) = parameter
                 .split_once(char::is_whitespace)
@@ -818,7 +818,7 @@ fn parse_kdoc(text: &str) -> KDoc {
             if !text.is_empty() && !already_documented {
                 parameter_descriptions.insert(name.to_owned(), text.to_owned());
             }
-        } else if let Some(guidance) = kdoc_tag_value(line, "@guidance") {
+        } else if let Some(guidance) = doc_tag_suffix(line, "@guidance") {
             block = Block::Guidance;
             let guidance = guidance.trim();
             best_practices.push(RegistryBestPractice {
@@ -864,11 +864,6 @@ fn parse_kdoc(text: &str) -> KDoc {
         deprecation,
         example: non_empty(fenced.join("\n").trim()),
     }
-}
-
-fn kdoc_tag_value<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
-    let value = line.strip_prefix(tag)?;
-    (value.is_empty() || value.chars().next().is_some_and(char::is_whitespace)).then_some(value)
 }
 
 fn deprecated_annotation(

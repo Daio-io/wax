@@ -46,8 +46,8 @@ struct PackEnrichment {
     parameter_description: Option<String>,
     enum_values: Vec<String>,
     best_practices: Vec<String>,
-    has_deprecation: bool,
-    has_example_attachment: bool,
+    deprecation_message: Option<String>,
+    examples: Vec<String>,
 }
 
 fn enrich_react() -> PackEnrichment {
@@ -139,11 +139,16 @@ fn summarize(language: &'static str, document: &RegistryDocument) -> PackEnrichm
             .iter()
             .map(|practice| practice.description.clone())
             .collect(),
-        has_deprecation: details.deprecation.is_some(),
-        has_example_attachment: details
+        deprecation_message: details
+            .deprecation
+            .as_ref()
+            .and_then(|deprecation| deprecation.message.clone()),
+        examples: details
             .attachments
             .iter()
-            .any(|attachment| attachment.kind == RegistrySourceKind::Example),
+            .filter(|attachment| attachment.kind == RegistrySourceKind::Example)
+            .map(|attachment| attachment.content.clone())
+            .collect(),
     }
 }
 
@@ -151,7 +156,19 @@ fn summarize(language: &'static str, document: &RegistryDocument) -> PackEnrichm
 fn parser_packs_share_rich_button_enrichment_semantics() {
     let packs = [enrich_react(), enrich_compose(), enrich_swift()];
 
-    for pack in &packs {
+    let expected = [
+        ("Use ActionButton instead.", r#"<Button tone="quiet" />"#),
+        (
+            "Prefer ActionButton instead.",
+            r#"RichButton(text = "Go") {}"#,
+        ),
+        (
+            "Use ActionButton instead.",
+            "RichButton(tone: .quiet, disabled: false)\n- Guidance: Example-only guidance.",
+        ),
+    ];
+
+    for (pack, (deprecation, example)) in packs.iter().zip(expected) {
         assert_eq!(
             pack.status,
             RegistryExtractionStatus::Complete,
@@ -188,14 +205,16 @@ fn parser_packs_share_rich_button_enrichment_semantics() {
             "{} should join wrapped guidance and preserve item order",
             pack.language
         );
-        assert!(
-            pack.has_deprecation,
-            "{} should surface deprecation notes when present",
+        assert_eq!(
+            pack.deprecation_message.as_deref(),
+            Some(deprecation),
+            "{} should surface the declared deprecation message",
             pack.language
         );
-        assert!(
-            pack.has_example_attachment,
-            "{} should materialize an example attachment",
+        assert_eq!(
+            pack.examples,
+            [example],
+            "{} should preserve literal example content",
             pack.language
         );
     }
