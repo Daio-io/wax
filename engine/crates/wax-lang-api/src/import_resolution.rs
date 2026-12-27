@@ -212,68 +212,57 @@ impl RegistryComponentIndex {
 
     /// Resolves a named npm import, preferring an exact registry specifier.
     ///
-    /// A root entry can match imports from its subpaths. Subpath entries are
-    /// matched only by their exact import specifier; root-export validation is
-    /// the responsibility of callers with a module graph.
+    /// A root entry can match imports from its subpaths. A root import needs
+    /// export evidence to resolve to a subpath entry.
     #[must_use]
     pub fn resolve_npm(
         &self,
         name: &str,
         specifier: &str,
     ) -> Option<(RegistryImportMatch, Option<&DesignSystemComponent>)> {
+        self.resolve_npm_with_export(name, specifier, |_| false)
+    }
+
+    /// Resolves a named npm import with proof supplied by the caller's module graph.
+    ///
+    /// After exact matches and package-root entries, a root import can resolve
+    /// to a unique same-package subpath. `proves_export` receives that registry
+    /// specifier and must verify that it exports the imported binding.
+    /// Multiple eligible subpaths remain candidates regardless of export proof.
+    #[must_use]
+    pub fn resolve_npm_with_export(
+        &self,
+        name: &str,
+        specifier: &str,
+        proves_export: impl FnOnce(&str) -> bool,
+    ) -> Option<(RegistryImportMatch, Option<&DesignSystemComponent>)> {
+        let targets = self.names.get(name)?;
         let exact = self.resolve(name, Some(specifier))?;
         if exact.0 != RegistryImportMatch::Mismatch {
             return Some(exact);
         }
+
         let root = npm_import_package_root(specifier);
-        let root_targets: Vec<_> = self
-            .names
-            .get(name)
-            .into_iter()
-            .flatten()
-            .filter(|target| {
-                target.package.as_deref().is_some_and(|package| {
-                    package != root && npm_import_package_root(package) == root
-                })
-            })
-            .collect();
-        if specifier == root && root_targets.len() > 1 {
-            return Some((
-                RegistryImportMatch::Candidate,
-                root_targets
-                    .first()
-                    .map(|target| &self.components[target.component]),
-            ));
-        }
-        if specifier != root
-            && self.names.get(name).is_some_and(|targets| {
-                targets
-                    .iter()
-                    .any(|target| target.package.as_deref() == Some(root.as_str()))
-            })
-        {
+        if specifier != root {
             return self.resolve(name, Some(&root));
         }
-        let targets = self.names.get(name)?;
-        let matching: Vec<_> = targets
-            .iter()
-            .filter(|target| {
-                target
-                    .package
-                    .as_deref()
-                    .is_some_and(|package| package == specifier)
-            })
-            .collect();
-        if matching.len() > 1 {
-            return Some((RegistryImportMatch::Candidate, None));
+
+        let mut subpaths = targets.iter().filter_map(|target| {
+            let package = target.package.as_deref()?;
+            package
+                .strip_prefix(specifier)?
+                .starts_with('/')
+                .then_some((package, &self.components[target.component]))
+        });
+        if let Some((package, component)) = subpaths.next() {
+            if subpaths.next().is_some() {
+                return Some((RegistryImportMatch::Candidate, Some(component)));
+            }
+            if proves_export(package) {
+                return Some((RegistryImportMatch::Resolved, Some(component)));
+            }
         }
-        let Some(target) = matching.first() else {
-            return Some(exact);
-        };
-        Some((
-            RegistryImportMatch::Resolved,
-            Some(&self.components[target.component]),
-        ))
+        Some(exact)
     }
 }
 

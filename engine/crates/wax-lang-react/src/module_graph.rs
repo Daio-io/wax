@@ -88,6 +88,7 @@ pub struct ReactModuleGraph {
     pub modules: BTreeMap<PathBuf, ReactModuleRecord>,
     path_aliases: BTreeSet<String>,
     package_owners: BTreeMap<PathBuf, String>,
+    known_files: BTreeSet<PathBuf>,
 }
 
 impl ReactModuleGraph {
@@ -162,6 +163,35 @@ impl ReactModuleGraph {
                     symbol,
                 })
             })
+    }
+
+    pub(crate) fn subpath_exports_import(
+        &self,
+        config: &ReactScanConfig,
+        import: &ImportBinding,
+        resolved: &ResolvedSymbol,
+        subpath: &str,
+    ) -> bool {
+        let (ImportedSymbol::Named(name), Some(source_module)) =
+            (&import.imported_symbol, &import.source_module)
+        else {
+            return false;
+        };
+        let resolver = ModuleResolver::new(config, &self.known_files, None);
+        // The import can resolve via a path alias or to an entrypoint lacking the named export.
+        if resolver
+            .resolve_package(&import.source_specifier, &import.imported_symbol)
+            .as_ref()
+            != Some(source_module)
+            || self.resolve_export(source_module, name).as_ref() != Some(resolved)
+        {
+            return false;
+        }
+        resolver
+            .resolve_package(subpath, &import.imported_symbol)
+            .and_then(|module| self.resolve_export(&module, name))
+            .as_ref()
+            == Some(resolved)
     }
 
     /// Resolves one export name to a source module and symbol.
@@ -501,6 +531,7 @@ pub fn build_react_module_graph(
         graph.modules.insert(parsed.file.clone(), record);
     }
 
+    graph.known_files = known_files;
     ReactModuleGraphBuild { graph, diagnostics }
 }
 

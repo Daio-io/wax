@@ -1047,28 +1047,171 @@ fn subpath_resolution_evidence_keeps_the_observed_import_specifier() {
 }
 
 #[test]
-fn configured_package_scan_keeps_ambiguous_and_unexported_names_unresolved() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/package-subpaths");
-    let request = scan_request(&root, "package-subpaths");
-    let facts = ReactLanguage::new().scan(&request).unwrap();
-    let site = |symbol: &str| {
-        facts
-            .usage_sites
-            .iter()
-            .find(|site| site.symbol == symbol)
-            .unwrap()
-    };
+fn configured_root_import_requires_a_unique_subpath_export_of_the_same_binding() {
     use wax_contract::{
-        MatchStatus::{Candidate, Resolved, Unresolved},
-        ResolutionEvidenceKind,
+        CalleeOrigin::*, MatchStatus::*, ResolutionEvidence, ResolutionEvidenceKind::*,
     };
 
-    assert_eq!(site("RootPanel").match_status, Candidate);
-    assert_eq!(
-        site("RootPanel").resolution_evidence.kind,
-        ResolutionEvidenceKind::RegistryImportAmbiguous
+    for (target, proven) in [
+        (Some("design-system/src/badge.tsx"), true),
+        (None, false),
+        (Some("design-system/src/button-entry.ts"), false),
+    ] {
+        let mut request = configured_package_subpath_request();
+        if let Some(target) = target {
+            request.config["packages"]["@acme/ui"]["exports"]["./badge"] =
+                serde_json::json!(target);
+        }
+        let facts = ReactLanguage::new().scan(&request).unwrap();
+        let root_badge = if proven {
+            (Some("Badge"), Resolved, Registry, RegistryPackageMatch)
+        } else {
+            (None, Unresolved, Application, PackageMismatch)
+        };
+        for (written, package, (identity, status, origin, kind)) in [
+            ("RootBadge", "@acme/ui", root_badge),
+            (
+                "RootPanel",
+                "@acme/ui",
+                (
+                    Some("@acme/ui/button#Panel"),
+                    Candidate,
+                    Registry,
+                    RegistryImportAmbiguous,
+                ),
+            ),
+            (
+                "OtherBadge",
+                "@other/ui/badge",
+                (None, Unresolved, External, PackageMismatch),
+            ),
+        ] {
+            let site = facts
+                .usage_sites
+                .iter()
+                .find(|site| site.symbol == written)
+                .unwrap();
+            assert_eq!(
+                (
+                    site.registry_symbol.as_deref(),
+                    site.match_status,
+                    site.callee_origin,
+                    &site.resolution_evidence
+                ),
+                (
+                    identity,
+                    status,
+                    origin,
+                    &ResolutionEvidence {
+                        kind,
+                        package: Some(package.to_owned())
+                    }
+                ),
+                "{written}, subpath target={target:?}"
+            );
+        }
+        let counts = &facts.counts.registry;
+        assert_eq!(counts.used_component_count, 4);
+        assert_eq!(
+            counts.resolved_raw_invocation_count,
+            if proven { 5 } else { 4 }
+        );
+        assert_eq!(counts.candidate_raw_invocation_count, 1);
+    }
+}
+
+#[test]
+fn a_path_alias_cannot_supply_package_export_proof() {
+    use wax_contract::{CalleeOrigin, MatchStatus, ResolutionEvidence, ResolutionEvidenceKind};
+
+    let mut request = configured_package_subpath_request();
+    request.config["packages"]["@acme/ui"]["exports"] = serde_json::json!({
+        "./badge": "design-system/src/badge.tsx"
+    });
+    request.config.insert(
+        "aliases".to_owned(),
+        serde_json::json!({
+            "@acme/ui": ["design-system/src/badge.tsx"]
+        }),
     );
-    assert_eq!(site("RootButton").match_status, Resolved);
-    assert_eq!(site("RootBadge").match_status, Unresolved);
-    assert_eq!(site("SubpathBadge").match_status, Resolved);
+    let facts = ReactLanguage::new().scan(&request).unwrap();
+    let site = facts
+        .usage_sites
+        .iter()
+        .find(|site| site.symbol == "RootBadge")
+        .unwrap();
+    assert_eq!(
+        (
+            site.registry_symbol.as_deref(),
+            site.match_status,
+            site.callee_origin,
+            &site.resolution_evidence
+        ),
+        (
+            None,
+            MatchStatus::Unresolved,
+            CalleeOrigin::Application,
+            &ResolutionEvidence {
+                kind: ResolutionEvidenceKind::PackageMismatch,
+                package: Some("@acme/ui".to_owned()),
+            }
+        )
+    );
+}
+
+fn configured_package_subpath_request() -> ScanRequest {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/package-subpaths");
+    let mut request = scan_request(&root, "configured-package-subpaths");
+    request.config["registry"] = serde_json::json!("design-system/scan-registry.json");
+    request.config["roots"] = serde_json::json!(["src", "design-system/src"]);
+    request.config["packages"] = serde_json::json!({
+        "@acme/ui": {
+            "exports": {
+                ".": "design-system/src/index.ts",
+                "./button": "design-system/src/button-entry.ts"
+            }
+        }
+    });
+    request
+}
+
+#[test]
+fn exact_named_imports_resolve_to_their_own_package_with_or_without_exports() {
+    use wax_contract::{CalleeOrigin, MatchStatus, ResolutionEvidence, ResolutionEvidenceKind};
+
+    let mut request = configured_package_subpath_request();
+    for configured in [true, false] {
+        if !configured {
+            request.config.remove("packages");
+        }
+        let facts = ReactLanguage::new().scan(&request).unwrap();
+        for (written, specifier, identity) in [
+            ("RootButton", "@acme/ui", "@acme/ui#Button"),
+            ("SubpathButton", "@acme/ui/button", "@acme/ui/button#Button"),
+        ] {
+            let site = facts
+                .usage_sites
+                .iter()
+                .find(|site| site.symbol == written)
+                .unwrap();
+            assert_eq!(
+                (
+                    site.registry_symbol.as_deref(),
+                    site.match_status,
+                    site.callee_origin,
+                    &site.resolution_evidence
+                ),
+                (
+                    Some(identity),
+                    MatchStatus::Resolved,
+                    CalleeOrigin::Registry,
+                    &ResolutionEvidence {
+                        kind: ResolutionEvidenceKind::RegistryPackageMatch,
+                        package: Some(specifier.to_owned()),
+                    }
+                ),
+                "{written}, configured={configured}"
+            );
+        }
+    }
 }

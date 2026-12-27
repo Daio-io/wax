@@ -1318,8 +1318,15 @@ fn classify_jsx_usage(
             })
             .map(Cow::Borrowed)
     } else {
-        registry_lookup_name(parsed, module_graph, config, registry, candidate, resolved)
-            .map(Cow::Owned)
+        registry_lookup_name(
+            parsed,
+            module_graph,
+            config,
+            registry,
+            candidate,
+            resolved.as_ref(),
+        )
+        .map(Cow::Owned)
     };
     if name.is_none()
         && candidate.parent_component.is_none()
@@ -1340,88 +1347,29 @@ fn classify_jsx_usage(
                 })
         });
     let registry_match = name.as_deref().and_then(|name| match bare_npm_specifier {
-        Some(specifier) if registry.default_imports.contains_key(specifier) => {
+        Some(specifier)
+            if import.is_some_and(|binding| binding.imported_symbol == ImportedSymbol::Default)
+                && registry.default_imports.contains_key(specifier) =>
+        {
             registry.components.resolve(name, import_package.as_deref())
         }
         Some(specifier) => {
-            let matched = registry.components.resolve_npm(name, specifier);
-            let root = wax_lang_api::npm_import_package_root(specifier);
-            if specifier == root {
-                let subpath_targets: Vec<_> = registry
-                    .components
-                    .components()
-                    .iter()
-                    .filter(|component| {
-                        component.symbol == name
-                            && component.registry_symbol.contains('#')
-                            && component.registry_symbol.split_once('#').is_some_and(
-                                |(package, _)| {
-                                    package != root
-                                        && wax_lang_api::npm_import_package_root(package) == root
-                                },
-                            )
-                    })
-                    .collect();
-                if !subpath_targets.is_empty() {
-                    let resolved_export = if subpath_targets.len() == 1 {
-                        import
-                            .and_then(|binding| {
-                                module_graph.resolve_import(&parsed.file, &binding.local_name)
-                            })
-                            .filter(|resolved| resolved.symbol == name)
-                            .and_then(|resolved| {
-                                subpath_targets
-                                    .iter()
-                                    .find(|component| {
-                                        component.registry_symbol.ends_with(&format!("#{name}"))
-                                    })
-                                    .filter(|_| {
-                                        module_graph.owning_package(&resolved.module)
-                                            == Some(root.as_str())
-                                    })
-                                    .map(|component| {
-                                        (RegistryImportMatch::Resolved, Some(*component))
-                                    })
-                            })
-                    } else {
-                        None
-                    };
-                    if let Some(resolved_export) = resolved_export {
-                        return Some(resolved_export);
-                    }
-                    if subpath_targets.len() > 1 {
-                        return Some((
-                            RegistryImportMatch::Candidate,
-                            subpath_targets.first().copied(),
-                        ));
-                    }
-                    return Some((RegistryImportMatch::Mismatch, None));
-                }
-            }
-            matched
+            registry
+                .components
+                .resolve_npm_with_export(name, specifier, |subpath| {
+                    import
+                        .zip(resolved.as_ref())
+                        .is_some_and(|(import, resolved)| {
+                            module_graph.subpath_exports_import(config, import, resolved, subpath)
+                        })
+                })
         }
         None => registry.components.resolve(name, import_package.as_deref()),
-    });
-    let registry_match = registry_match.map(|(match_kind, target)| {
-        if match_kind == RegistryImportMatch::Candidate && target.is_none() {
-            (RegistryImportMatch::Mismatch, None)
-        } else {
-            (match_kind, target)
-        }
     });
     let import_ambiguous = registry_match.is_some_and(|(matched, _)| {
         matched == RegistryImportMatch::Candidate && bare_npm_specifier.is_some()
     });
-    let target = registry_match.and_then(|(_, target)| target).or_else(|| {
-        registry_match
-            .is_some_and(|(kind, _)| kind == RegistryImportMatch::Candidate)
-            .then(|| {
-                name.as_deref()
-                    .and_then(|name| registry.components.resolve(name, None))
-            })
-            .flatten()
-            .and_then(|(_, target)| target)
-    });
+    let target = registry_match.and_then(|(_, target)| target);
     let classification = classify_registry_usage(
         registry_match.map(|(classification, _)| classification),
         import_ambiguous,
@@ -1462,12 +1410,12 @@ fn registry_lookup_name(
     config: &ReactScanConfig,
     registry: &ReactRegistryIndex,
     candidate: &JsxUsageCandidate,
-    resolved: Option<ResolvedSymbol>,
+    resolved: Option<&ResolvedSymbol>,
 ) -> Option<String> {
     let contains_name = |name: &str| registry.components.contains_name(name);
     if let Some(member) = jsx_member_path(candidate) {
         let import = module_graph.import_binding(&parsed.file, &candidate.binding_name);
-        let configured_namespace = resolved.as_ref().filter(|resolved| {
+        let configured_namespace = resolved.filter(|resolved| {
             resolved.symbol == "*"
                 && module_graph.import_resolves_through_configured_package(
                     &parsed.file,
@@ -1495,7 +1443,7 @@ fn registry_lookup_name(
     if let Some(resolved) = resolved
         && contains_name(&resolved.symbol)
     {
-        return Some(resolved.symbol);
+        return Some(resolved.symbol.clone());
     }
     [&candidate.symbol, &candidate.binding_name]
         .into_iter()

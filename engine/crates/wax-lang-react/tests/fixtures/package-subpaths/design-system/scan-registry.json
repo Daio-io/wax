@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "components": [
+    { "id": "ui.badge", "symbol": "Badge", "package": "@acme/ui/badge" },
+    { "id": "ui.button", "symbol": "Button", "package": "@acme/ui", "react_default_imports": ["@acme/ui/button"] },
+    { "id": "ui.button-subpath", "symbol": "Button", "package": "@acme/ui/button" },
+    { "id": "ui.panel", "symbol": "Panel", "package": "@acme/ui/panel" },
+    { "id": "wrong.panel", "symbol": "Panel", "package": "@acme/ui/button" }
+  ]
+}
