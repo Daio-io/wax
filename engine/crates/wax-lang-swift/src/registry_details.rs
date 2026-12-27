@@ -332,16 +332,14 @@ fn component_details(
     } else {
         find_direct_initializer(node, source_bytes)
     };
-    let attached = attached_source_prefix(source, node.start_position().row);
+    let attached = attached_source_prefix(source, node);
     let documentation = parse_documentation(&attached);
     let mut parameter_descriptions = documentation.parameter_descriptions.clone();
     if let Some(signature_node) =
         signature_node.filter(|signature_node| signature_node.start_byte() != node.start_byte())
     {
-        let initializer_documentation = parse_documentation(&attached_source_prefix(
-            source,
-            signature_node.start_position().row,
-        ));
+        let initializer_documentation =
+            parse_documentation(&attached_source_prefix(source, signature_node));
         for (name, description) in initializer_documentation.parameter_descriptions {
             parameter_descriptions.entry(name).or_insert(description);
         }
@@ -686,10 +684,16 @@ fn parameter_from_text(text: &str) -> Option<RegistryParameter> {
     })
 }
 
-fn attached_source_prefix(source: &str, declaration_row: usize) -> String {
+fn attached_source_prefix(source: &str, declaration: tree_sitter::Node<'_>) -> String {
+    let declaration_row = declaration.start_position().row;
+    let mut previous = declaration.prev_named_sibling();
+    while previous.is_some_and(|node| node.is_extra()) {
+        previous = previous.and_then(|node| node.prev_named_sibling());
+    }
+    let first_possible_row = previous.map_or(0, |node| node.end_position().row + 1);
     let lines = source.lines().collect::<Vec<_>>();
     let mut start = declaration_row.min(lines.len());
-    while start > 0 {
+    while start > first_possible_row {
         let previous = lines[start - 1].trim();
         if previous.starts_with("///")
             || previous.starts_with("/**")
@@ -729,6 +733,7 @@ struct DocLine<'a> {
     indent: usize,
     text: &'a str,
     block_boundary: bool,
+    ends_block: bool,
 }
 
 fn parse_documentation(attached: &str) -> SwiftDocumentation {
@@ -742,11 +747,16 @@ fn parse_documentation(attached: &str) -> SwiftDocumentation {
                 .or_else(|| line.strip_prefix("*/"))
                 .or_else(|| line.strip_prefix('*'))?;
             let content = content.trim_end();
+            let block_end = (!line.starts_with("///"))
+                .then(|| content.strip_suffix("*/"))
+                .flatten();
+            let content = block_end.unwrap_or(content).trim_end();
             let text = content.trim_start();
             Some(DocLine {
                 indent: content.len() - text.len(),
                 text,
                 block_boundary: line.starts_with("/**") || line.starts_with("*/"),
+                ends_block: block_end.is_some(),
             })
         })
         .collect::<Vec<_>>();
@@ -804,21 +814,8 @@ fn parse_documentation(attached: &str) -> SwiftDocumentation {
             });
         } else if line.eq_ignore_ascii_case("Example:") || line == "- Example:" {
             in_example = true;
-        } else if in_example && line.starts_with("```") {
-            let opening_width = line.len() - line.trim_start_matches('`').len();
-            index += 1;
-            while let Some(line) = lines.get(index) {
-                if line.block_boundary {
-                    break;
-                }
-                let content = line.text;
-                index += 1;
-                let after_ticks = content.trim_start_matches('`');
-                if after_ticks.is_empty() && content.len() >= opening_width {
-                    break;
-                }
-                example.push(content);
-            }
+        } else if in_example && let Some(opening_width) = example_fence_width(line) {
+            index = collect_example_fences(&lines, index, opening_width, &mut example);
             in_example = false;
             continue;
         } else if in_example && !line.is_empty() {
@@ -835,6 +832,45 @@ fn parse_documentation(attached: &str) -> SwiftDocumentation {
         deprecation,
         example: non_empty(example.join("\n").trim()),
     }
+}
+
+fn collect_example_fences<'a>(
+    lines: &[DocLine<'a>],
+    mut index: usize,
+    mut opening_width: usize,
+    example: &mut Vec<&'a str>,
+) -> usize {
+    loop {
+        index += 1;
+        while !lines[index - 1].ends_block {
+            let Some(line) = lines.get(index).filter(|line| !line.block_boundary) else {
+                return index;
+            };
+            index += 1;
+            if line.text.trim_start_matches('`').is_empty() && line.text.len() >= opening_width {
+                break;
+            }
+            example.push(line.text);
+        }
+
+        if lines[index - 1].ends_block {
+            return index;
+        }
+        let Some(width) = lines
+            .get(index)
+            .filter(|line| !line.block_boundary)
+            .and_then(|line| example_fence_width(line.text))
+        else {
+            return index;
+        };
+        opening_width = width;
+    }
+}
+
+fn example_fence_width(line: &str) -> Option<usize> {
+    let info = line.trim_start_matches('`');
+    let width = line.len() - info.len();
+    (width >= 3 && !info.contains('`')).then_some(width)
 }
 
 fn collect_parameter_section(

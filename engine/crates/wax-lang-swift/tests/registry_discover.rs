@@ -206,6 +206,124 @@ public func NextCard() -> some View {
 }
 
 #[test]
+fn discover_registry_details_ends_examples_at_inline_block_comment_terminators() -> io::Result<()> {
+    for ending in ["Card()\n * ``` */", "Card() */"] {
+        let details = discover_card_docs(&format!(
+            "/**\n * - Example:\n * ```swift\n * {ending}\n/// - Guidance: Keep short."
+        ))?;
+
+        assert_eq!(details.attachments[0].content, "Card()", "{ending}");
+        assert_eq!(details.best_practices[0].description, "Keep short.");
+    }
+    Ok(())
+}
+
+#[test]
+fn discover_registry_details_isolates_docs_from_adjacent_attributed_declaration() -> io::Result<()>
+{
+    let details = discover_card_docs(
+        r#"/// - Example:
+/// ```swift
+/// Other()
+@ViewBuilder public func Other() -> some View { Text("o") }
+/// Card docs.
+/// - Guidance: Keep short.
+/// - Parameter title: The title."#,
+    )?;
+
+    assert_eq!(details.documentation.as_deref(), Some("Card docs."));
+    assert!(details.attachments.is_empty());
+    assert_eq!(details.best_practices[0].description, "Keep short.");
+    assert_eq!(
+        details.signature.unwrap().parameters[0]
+            .description
+            .as_deref(),
+        Some("The title.")
+    );
+    Ok(())
+}
+
+#[test]
+fn discover_registry_details_preserves_inline_code_and_following_directives() -> io::Result<()> {
+    let details = discover_card_docs(
+        r#"/// - Example:
+/// ```Card()```
+/// More prose.
+/// - Guidance: Keep short.
+/// - Parameter title: The title."#,
+    )?;
+
+    assert_eq!(details.attachments[0].content, "```Card()```\nMore prose.");
+    assert_eq!(details.best_practices[0].description, "Keep short.");
+    assert_eq!(
+        details.signature.unwrap().parameters[0]
+            .description
+            .as_deref(),
+        Some("The title.")
+    );
+    Ok(())
+}
+
+#[test]
+fn discover_registry_details_keeps_consecutive_example_fences_literal() -> io::Result<()> {
+    let details = discover_card_docs(
+        r#"/// Card docs.
+/// - Example:
+/// ```swift
+/// Card()
+/// ```
+/// ```swift
+/// - Guidance: Literal text.
+/// ```
+/// After the examples.
+/// - Guidance: Keep short."#,
+    )?;
+
+    assert_eq!(
+        details.documentation.as_deref(),
+        Some("Card docs.\nAfter the examples.")
+    );
+    assert_eq!(
+        details.attachments[0].content,
+        "Card()\n- Guidance: Literal text."
+    );
+    assert_eq!(details.best_practices.len(), 1);
+    assert_eq!(details.best_practices[0].description, "Keep short.");
+    Ok(())
+}
+
+fn discover_card_docs(prefix: &str) -> io::Result<wax_contract::RegistryDetails> {
+    let repo = tempfile::tempdir()?;
+    fs::create_dir(repo.path().join("Sources"))?;
+    fs::write(
+        repo.path().join("Sources/Card.swift"),
+        format!(
+            "import SwiftUI\n\n{prefix}\npublic func Card(title: String) -> some View {{ Text(title) }}\n"
+        ),
+    )?;
+    let result = discover_registry_details(&DiscoverRegistryRequest {
+        api_version: WIRE_API_VERSION,
+        language_id: "swift".try_into().unwrap(),
+        repo_root: repo.path().to_string_lossy().into_owned(),
+        roots: vec!["Sources".to_owned()],
+        registry: serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "components": [{"id": "card", "symbol": "Card"}]
+        }))
+        .unwrap(),
+    })
+    .expect("discover card");
+    Ok(result
+        .document
+        .components
+        .into_iter()
+        .next()
+        .unwrap()
+        .details
+        .unwrap())
+}
+
+#[test]
 fn discover_registry_details_parses_docc_parameter_blocks_and_continuations() -> io::Result<()> {
     let tempdir = tempfile::tempdir()?;
     let sources = tempdir.path().join("Sources");
