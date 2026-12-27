@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use swc_common::Spanned;
 use swc_ecma_ast::{
     Decl, DefaultDecl, ExportDecl, ExportDefaultDecl, ExportDefaultExpr, ExportSpecifier, Expr,
-    ImportSpecifier, ModuleDecl, ModuleExportName, ModuleItem, Pat,
+    Ident, ImportSpecifier, ModuleDecl, ModuleExportName, ModuleItem, Pat,
 };
 use wax_contract::{Diagnostic, DiagnosticSeverity};
 use wax_lang_api::normalize_repo_relative_path;
@@ -88,6 +88,7 @@ pub struct ReactModuleGraph {
     pub modules: BTreeMap<PathBuf, ReactModuleRecord>,
     path_aliases: BTreeSet<String>,
     package_owners: BTreeMap<PathBuf, String>,
+    known_files: BTreeSet<PathBuf>,
 }
 
 impl ReactModuleGraph {
@@ -162,6 +163,47 @@ impl ReactModuleGraph {
                     symbol,
                 })
             })
+    }
+
+    pub(crate) fn subpath_exports_import(
+        &self,
+        config: &ReactScanConfig,
+        import: &ImportBinding,
+        resolved: &ResolvedSymbol,
+        registry_name: &str,
+        subpath: &str,
+    ) -> bool {
+        let (ImportedSymbol::Named(name), Some(source_module)) =
+            (&import.imported_symbol, &import.source_module)
+        else {
+            return false;
+        };
+        if registry_name != name && registry_name != resolved.symbol {
+            return false;
+        }
+        let resolver = ModuleResolver::new(config, &self.known_files, None);
+        // The import can resolve via a path alias or to an entrypoint lacking the named export.
+        if resolver
+            .resolve_package(&import.source_specifier, &import.imported_symbol)
+            .as_ref()
+            != Some(source_module)
+            || self.resolve_export(source_module, name).as_ref() != Some(resolved)
+        {
+            return false;
+        }
+        let exports_binding = |symbol, export_name| {
+            resolver
+                .resolve_package(subpath, symbol)
+                .and_then(|module| self.resolve_export(&module, export_name))
+                .as_ref()
+                == Some(resolved)
+        };
+        exports_binding(&import.imported_symbol, name)
+            || (name != &resolved.symbol
+                && exports_binding(
+                    &ImportedSymbol::Named(resolved.symbol.clone()),
+                    &resolved.symbol,
+                ))
     }
 
     /// Resolves one export name to a source module and symbol.
@@ -385,13 +427,19 @@ pub fn build_react_module_graph(
                                 if named_specifier.is_type_only {
                                     continue;
                                 }
-                                let imported = named_specifier.imported.as_ref().map_or_else(
-                                    || named_specifier.local.sym.to_string(),
-                                    module_export_name,
-                                );
+                                let imported = if default_import_local(specifier).is_some() {
+                                    ImportedSymbol::Default
+                                } else {
+                                    ImportedSymbol::Named(
+                                        named_specifier.imported.as_ref().map_or_else(
+                                            || named_specifier.local.sym.to_string(),
+                                            module_export_name,
+                                        ),
+                                    )
+                                };
                                 (
                                     named_specifier.local.sym.to_string(),
-                                    ImportedSymbol::Named(imported),
+                                    imported,
                                     named_specifier.span,
                                 )
                             }
@@ -501,6 +549,7 @@ pub fn build_react_module_graph(
         graph.modules.insert(parsed.file.clone(), record);
     }
 
+    graph.known_files = known_files;
     ReactModuleGraphBuild { graph, diagnostics }
 }
 
@@ -971,6 +1020,22 @@ pub(crate) fn normalize_relative_path(path: &Path) -> Option<PathBuf> {
         }
     }
     Some(normalized)
+}
+
+pub(crate) fn default_import_local(specifier: &ImportSpecifier) -> Option<&Ident> {
+    match specifier {
+        ImportSpecifier::Default(default) => Some(&default.local),
+        ImportSpecifier::Named(named)
+            if !named.is_type_only
+                && named.imported.as_ref().is_some_and(|name| match name {
+                    ModuleExportName::Ident(ident) => ident.sym == "default",
+                    ModuleExportName::Str(value) => value.value.as_str() == Some("default"),
+                }) =>
+        {
+            Some(&named.local)
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn module_export_name(name: &ModuleExportName) -> String {

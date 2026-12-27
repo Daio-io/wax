@@ -967,3 +967,47 @@ export const App = () => <><Card.Panel /><NamedCard /><LegacyCard /></>;"#,
         assert_eq!(site.resolution_evidence.kind, evidence, "{written}");
     }
 }
+
+#[test]
+fn npm_root_fallback_requires_proof_for_a_unique_same_package_alias() {
+    use serde_json::json;
+    use wax_lang_api::{RegistryComponentIndex, RegistryImportMatch};
+
+    let mut entries =
+        vec![json!({"symbol":"Button","package":"@acme/ui/button","aliases":["Action"]})];
+    for (add_unrelated, identity) in [(false, "Button"), (true, "@acme/ui/button#Button")] {
+        if add_unrelated {
+            entries
+                .push(json!({"symbol":"Button","package":"@other/ui/button","aliases":["Action"]}));
+        }
+        let index = RegistryComponentIndex::from_components(&entries).unwrap();
+        let (kind, target) = index
+            .resolve_npm_with_export("Action", "@acme/ui", |subpath| subpath == "@acme/ui/button")
+            .unwrap();
+        assert_eq!(kind, RegistryImportMatch::Resolved);
+        assert_eq!(target.unwrap().registry_symbol, identity);
+        assert_eq!(
+            index.resolve_npm("Action", "@acme/ui"),
+            Some((RegistryImportMatch::Mismatch, None))
+        );
+        assert_eq!(
+            index.resolve_npm_with_export("Action", "@acme/ui/other", |_| true),
+            Some((RegistryImportMatch::Mismatch, None))
+        );
+    }
+
+    entries.push(json!({"symbol":"Button","package":"@acme/ui/other","aliases":["Action"]}));
+    let index = RegistryComponentIndex::from_components(&entries).unwrap();
+    let (kind, _) = index
+        .resolve_npm_with_export("Action", "@acme/ui", |subpath| subpath == "@acme/ui/button")
+        .unwrap();
+    assert_eq!(kind, RegistryImportMatch::Candidate);
+
+    entries.push(json!({"symbol":"Button","package":"@acme/ui","aliases":["Action"]}));
+    let index = RegistryComponentIndex::from_components(&entries).unwrap();
+    let (kind, target) = index
+        .resolve_npm_with_export("Action", "@acme/ui", |_| true)
+        .unwrap();
+    assert_eq!(kind, RegistryImportMatch::Resolved);
+    assert_eq!(target.unwrap().registry_symbol, "@acme/ui#Button");
+}

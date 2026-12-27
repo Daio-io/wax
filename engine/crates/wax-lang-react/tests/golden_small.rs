@@ -1,6 +1,9 @@
 use std::path::{Path, PathBuf};
 
-use wax_contract::{LanguageId, ScanFacts, StyleContext, TokenCategory};
+use wax_contract::{
+    CalleeOrigin, LanguageId, MatchStatus, ResolutionEvidence, ResolutionEvidenceKind, ScanFacts,
+    StyleContext, TokenCategory,
+};
 use wax_lang_api::{DiscoverRegistryRequest, ScanRequest, ScanRequestType, WIRE_API_VERSION};
 use wax_lang_react::{
     ReactConfigMode, ReactLanguage, collect_react_source_files, configured_scan_facts,
@@ -1047,28 +1050,333 @@ fn subpath_resolution_evidence_keeps_the_observed_import_specifier() {
 }
 
 #[test]
-fn configured_package_scan_keeps_ambiguous_and_unexported_names_unresolved() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/package-subpaths");
-    let request = scan_request(&root, "package-subpaths");
-    let facts = ReactLanguage::new().scan(&request).unwrap();
-    let site = |symbol: &str| {
-        facts
-            .usage_sites
-            .iter()
-            .find(|site| site.symbol == symbol)
-            .unwrap()
-    };
-    use wax_contract::{
-        MatchStatus::{Candidate, Resolved, Unresolved},
-        ResolutionEvidenceKind,
-    };
+fn configured_root_import_requires_a_unique_subpath_export_of_the_same_binding() {
+    use wax_contract::{CalleeOrigin::*, MatchStatus::*, ResolutionEvidenceKind::*};
 
-    assert_eq!(site("RootPanel").match_status, Candidate);
-    assert_eq!(
-        site("RootPanel").resolution_evidence.kind,
-        ResolutionEvidenceKind::RegistryImportAmbiguous
+    for (target, proven) in [
+        (Some("design-system/src/badge.tsx"), true),
+        (None, false),
+        (Some("design-system/src/button-entry.ts"), false),
+    ] {
+        let mut request = configured_package_subpath_request();
+        if let Some(target) = target {
+            request.config["packages"]["@acme/ui"]["exports"]["./badge"] =
+                serde_json::json!(target);
+        }
+        let facts = ReactLanguage::new().scan(&request).unwrap();
+        let root_badge = if proven {
+            (Some("Badge"), Resolved, Registry, RegistryPackageMatch)
+        } else {
+            (None, Unresolved, Application, PackageMismatch)
+        };
+        for (written, package, (identity, status, origin, kind)) in [
+            ("RootBadge", "@acme/ui", root_badge),
+            (
+                "RootPanel",
+                "@acme/ui",
+                (
+                    Some("@acme/ui/button#Panel"),
+                    Candidate,
+                    Registry,
+                    RegistryImportAmbiguous,
+                ),
+            ),
+            (
+                "OtherBadge",
+                "@other/ui/badge",
+                (None, Unresolved, External, PackageMismatch),
+            ),
+        ] {
+            assert_registry_usage(&facts, written, package, (identity, status, origin, kind));
+        }
+        let counts = &facts.counts.registry;
+        assert_eq!(counts.used_component_count, 4);
+        assert_eq!(
+            counts.resolved_raw_invocation_count,
+            if proven { 5 } else { 4 }
+        );
+        assert_eq!(counts.candidate_raw_invocation_count, 1);
+    }
+}
+
+#[test]
+fn configured_root_rename_resolves_to_the_registered_subpath_binding() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::create_dir(root.join("design-system")).unwrap();
+    for (path, source) in [
+        (
+            "src/App.tsx",
+            "import { Action } from '@acme/ui'; export const App = () => <Action />;",
+        ),
+        (
+            "design-system/index.ts",
+            "export { Badge as Action } from './badge';",
+        ),
+        (
+            "design-system/badge.tsx",
+            "export const Badge = () => <span />;",
+        ),
+        (
+            "design-system/registry.json",
+            r#"{"schema_version":1,"components":[{"id":"ui.badge","symbol":"Badge","package":"@acme/ui/badge"}]}"#,
+        ),
+    ] {
+        std::fs::write(root.join(path), source).unwrap();
+    }
+    let mut request = scan_request(root, "renamed-root-export");
+    request.config["roots"] = serde_json::json!(["src", "design-system"]);
+    request.config["packages"] = serde_json::json!({
+        "@acme/ui": {
+            "exports": {
+                ".": "design-system/index.ts",
+                "./badge": "design-system/badge.tsx"
+            }
+        }
+    });
+
+    let facts = ReactLanguage::new().scan(&request).unwrap();
+    assert_registry_usage(
+        &facts,
+        "Action",
+        "@acme/ui",
+        (
+            Some("Badge"),
+            MatchStatus::Resolved,
+            CalleeOrigin::Registry,
+            ResolutionEvidenceKind::RegistryPackageMatch,
+        ),
     );
-    assert_eq!(site("RootButton").match_status, Resolved);
-    assert_eq!(site("RootBadge").match_status, Unresolved);
-    assert_eq!(site("SubpathBadge").match_status, Resolved);
+}
+
+#[test]
+fn a_path_alias_cannot_supply_package_export_proof() {
+    let mut request = configured_package_subpath_request();
+    request.config["packages"]["@acme/ui"]["exports"] = serde_json::json!({
+        "./badge": "design-system/src/badge.tsx"
+    });
+    request.config.insert(
+        "aliases".to_owned(),
+        serde_json::json!({
+            "@acme/ui": ["design-system/src/badge.tsx"]
+        }),
+    );
+    let facts = ReactLanguage::new().scan(&request).unwrap();
+    assert_registry_usage(
+        &facts,
+        "RootBadge",
+        "@acme/ui",
+        (
+            None,
+            MatchStatus::Unresolved,
+            CalleeOrigin::Application,
+            ResolutionEvidenceKind::PackageMismatch,
+        ),
+    );
+}
+
+fn configured_package_subpath_request() -> ScanRequest {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/package-subpaths");
+    let mut request = scan_request(&root, "configured-package-subpaths");
+    request.config["registry"] = serde_json::json!("design-system/scan-registry.json");
+    request.config["roots"] = serde_json::json!(["src", "design-system/src"]);
+    request.config["packages"] = serde_json::json!({
+        "@acme/ui": {
+            "exports": {
+                ".": "design-system/src/index.ts",
+                "./button": "design-system/src/button-entry.ts"
+            }
+        }
+    });
+    request
+}
+
+#[test]
+fn exact_named_imports_resolve_to_their_own_package_with_or_without_exports() {
+    let mut request = configured_package_subpath_request();
+    for configured in [true, false] {
+        if !configured {
+            request.config.remove("packages");
+        }
+        let facts = ReactLanguage::new().scan(&request).unwrap();
+        for (written, specifier, identity) in [
+            ("RootButton", "@acme/ui", "@acme/ui#Button"),
+            ("SubpathButton", "@acme/ui/button", "@acme/ui/button#Button"),
+        ] {
+            assert_registry_usage(
+                &facts,
+                written,
+                specifier,
+                (
+                    Some(identity),
+                    MatchStatus::Resolved,
+                    CalleeOrigin::Registry,
+                    ResolutionEvidenceKind::RegistryPackageMatch,
+                ),
+            );
+        }
+    }
+}
+
+#[test]
+fn configured_root_import_cannot_resolve_a_different_component_by_local_alias() {
+    let (_fixture, request) = scan_package_sources(
+        "import { ButtonGroup as Button } from '@acme/ui'; export const App = () => <Button />;",
+        "export { Button, ButtonGroup } from './button';",
+        "export const Button = () => <button />; export const ButtonGroup = () => <div />;",
+        r#"[{"id":"ui.button","symbol":"Button","package":"@acme/ui/button"}]"#,
+    );
+    let facts = ReactLanguage::new().scan(&request).unwrap();
+    assert_registry_usage(
+        &facts,
+        "Button",
+        "@acme/ui",
+        (
+            None,
+            MatchStatus::Unresolved,
+            CalleeOrigin::Application,
+            ResolutionEvidenceKind::PackageMismatch,
+        ),
+    );
+}
+
+fn scan_package_sources(
+    app: &str,
+    root_export: &str,
+    button_export: &str,
+    components: &str,
+) -> (tempfile::TempDir, ScanRequest) {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    for (path, source) in [
+        ("src/App.tsx", app),
+        ("design-system/index.ts", root_export),
+        ("design-system/button.tsx", button_export),
+        (
+            "design-system/registry.json",
+            &format!(r#"{{"schema_version":1,"components":{components}}}"#),
+        ),
+    ] {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, source).unwrap();
+    }
+    let mut request = scan_request(root, "configured-package-exports");
+    request.config["roots"] = serde_json::json!(["src", "design-system"]);
+    request.config["packages"] = serde_json::json!({
+        "@acme/ui": {
+            "exports": {
+                ".": "design-system/index.ts",
+                "./button": "design-system/button.tsx"
+            }
+        }
+    });
+    (fixture, request)
+}
+
+#[test]
+fn both_default_import_spellings_use_the_registered_default_mapping() {
+    let (_fixture, mut request) = scan_package_sources(
+        "import Plain from '@acme/ui/button';
+         import { default as Renamed } from '@acme/ui/button';
+         export const App = () => <><Plain /><Renamed /></>;",
+        "export { default as Button } from './button';",
+        "export default function Button() { return <button />; }",
+        r#"[
+            {"id":"ui.button","symbol":"Button","package":"@acme/ui","react_default_imports":["@acme/ui/button"]},
+            {"id":"ui.subpath-button","symbol":"Button","package":"@acme/ui/button"}
+        ]"#,
+    );
+    for configured in [true, false] {
+        if !configured {
+            request.config.remove("packages");
+        }
+        let facts = ReactLanguage::new().scan(&request).unwrap();
+        for written in ["Plain", "Renamed"] {
+            assert_registry_usage(
+                &facts,
+                written,
+                "@acme/ui/button",
+                (
+                    Some("@acme/ui#Button"),
+                    MatchStatus::Resolved,
+                    CalleeOrigin::Registry,
+                    ResolutionEvidenceKind::RegistryPackageMatch,
+                ),
+            );
+        }
+    }
+}
+
+#[test]
+fn configured_root_import_through_deep_barrels_stays_unresolved() {
+    let (fixture, mut request) = scan_package_sources(
+        "import { Button } from '@acme/ui'; export const App = () => <Button />;",
+        "export { Button } from './components';",
+        "export const Button = () => <button />;",
+        r#"[
+            {"id":"ui.button","symbol":"Button","package":"@acme/ui/button"},
+            {"id":"other.button","symbol":"Button","package":"@other/ui"}
+        ]"#,
+    );
+    for (path, contents) in [
+        ("components.ts", "export { Button } from './button-entry';"),
+        ("button-entry.ts", "export { Button } from './button';"),
+    ] {
+        std::fs::write(fixture.path().join("design-system").join(path), contents).unwrap();
+    }
+    request.config["packages"]["@acme/ui"]["exports"]["./button"] =
+        serde_json::json!("design-system/button-entry.ts");
+    let facts = ReactLanguage::new().scan(&request).unwrap();
+    assert_registry_usage(
+        &facts,
+        "Button",
+        "@acme/ui",
+        (
+            None,
+            MatchStatus::Unresolved,
+            CalleeOrigin::Application,
+            ResolutionEvidenceKind::PackageMismatch,
+        ),
+    );
+    assert_eq!(facts.counts.registry.resolved_raw_invocation_count, 0);
+}
+
+#[track_caller]
+fn assert_registry_usage(
+    facts: &ScanFacts,
+    written: &str,
+    package: &str,
+    expected: (
+        Option<&str>,
+        MatchStatus,
+        CalleeOrigin,
+        ResolutionEvidenceKind,
+    ),
+) {
+    let site = facts
+        .usage_sites
+        .iter()
+        .find(|site| site.symbol == written)
+        .unwrap_or_else(|| panic!("no usage site for {written}"));
+    let (identity, status, origin, kind) = expected;
+    assert_eq!(
+        (
+            site.registry_symbol.as_deref(),
+            site.match_status,
+            site.callee_origin,
+            &site.resolution_evidence,
+        ),
+        (
+            identity,
+            status,
+            origin,
+            &ResolutionEvidence {
+                kind,
+                package: Some(package.to_owned()),
+            }
+        ),
+        "{written} imported from {package}"
+    );
 }
