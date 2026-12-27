@@ -14,6 +14,9 @@ enum class Style { strong, quiet }
  * @guidance Prefer
  *   touch-first controls.
  * @guidance Keep labels concise.
+ * @guidanceExtra Example-only guidance.
+ * @deprecatedSince 4.0
+ * @exampleExtra Ignore this example.
  * @deprecated Prefer ActionButton instead.
  * @sample com.example.ds.samples.RichButtonSample
  * ```

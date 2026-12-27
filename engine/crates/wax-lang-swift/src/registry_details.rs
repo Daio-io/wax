@@ -725,6 +725,12 @@ fn nearby_available_prefix(source: &str, declaration_row: usize) -> String {
     attributes.join("\n")
 }
 
+struct DocLine<'a> {
+    indent: usize,
+    text: &'a str,
+    block_boundary: bool,
+}
+
 fn parse_documentation(attached: &str) -> SwiftDocumentation {
     let lines = attached
         .lines()
@@ -737,27 +743,42 @@ fn parse_documentation(attached: &str) -> SwiftDocumentation {
                 .or_else(|| line.strip_prefix('*'))?;
             let content = content.trim_end();
             let text = content.trim_start();
-            Some((content.len() - text.len(), text))
+            Some(DocLine {
+                indent: content.len() - text.len(),
+                text,
+                block_boundary: line.starts_with("/**") || line.starts_with("*/"),
+            })
         })
         .collect::<Vec<_>>();
-    let parameter_descriptions = parameter_descriptions(&lines);
+    let mut parameter_descriptions = BTreeMap::new();
     let mut description = Vec::new();
     let mut example = Vec::new();
     let mut best_practices = Vec::new();
     let mut in_example = false;
-    let mut in_fence = false;
     let mut deprecation = None;
     let mut index = 0;
     while index < lines.len() {
-        let (indent, line) = lines[index];
+        let DocLine {
+            indent, text: line, ..
+        } = lines[index];
         if line == "- Parameters:" {
             in_example = false;
-            index = skip_parameter_section(&lines, index, indent);
+            index =
+                collect_parameter_section(&lines, index + 1, indent, &mut parameter_descriptions);
             continue;
         }
-        if line.strip_prefix("- Parameter ").is_some() {
+        if let Some(parameter) = line.strip_prefix("- Parameter ") {
             in_example = false;
-            index = skip_parameter_section(&lines, index, indent);
+            if let Some((name, initial)) = parameter.split_once(':') {
+                let (description, next) = continued_text(&lines, index + 1, indent, initial);
+                insert_first_non_empty(&mut parameter_descriptions, name.trim(), description);
+                index = next;
+            } else {
+                index += 1;
+                while index < lines.len() && lines[index].indent > indent {
+                    index += 1;
+                }
+            }
             continue;
         }
         if let Some(guidance) = line.strip_prefix("- Guidance:") {
@@ -784,9 +805,23 @@ fn parse_documentation(attached: &str) -> SwiftDocumentation {
         } else if line.eq_ignore_ascii_case("Example:") || line == "- Example:" {
             in_example = true;
         } else if in_example && line.starts_with("```") {
-            in_fence = !in_fence;
-            in_example = in_fence;
-        } else if in_example && (in_fence || !line.is_empty()) {
+            let opening_width = line.len() - line.trim_start_matches('`').len();
+            index += 1;
+            while let Some(line) = lines.get(index) {
+                if line.block_boundary {
+                    break;
+                }
+                let content = line.text;
+                index += 1;
+                let after_ticks = content.trim_start_matches('`');
+                if after_ticks.is_empty() && content.len() >= opening_width {
+                    break;
+                }
+                example.push(content);
+            }
+            in_example = false;
+            continue;
+        } else if in_example && !line.is_empty() {
             example.push(line);
         } else if !line.is_empty() {
             description.push(line);
@@ -802,51 +837,34 @@ fn parse_documentation(attached: &str) -> SwiftDocumentation {
     }
 }
 
-fn skip_parameter_section(lines: &[(usize, &str)], mut index: usize, indent: usize) -> usize {
-    index += 1;
-    while index < lines.len() && lines[index].0 > indent {
-        index += 1;
+fn collect_parameter_section(
+    lines: &[DocLine<'_>],
+    mut index: usize,
+    indent: usize,
+    descriptions: &mut BTreeMap<String, String>,
+) -> usize {
+    while index < lines.len() && lines[index].indent > indent {
+        let DocLine {
+            indent: parameter_indent,
+            text: parameter_line,
+            ..
+        } = lines[index];
+        if let Some((name, initial)) = parameter_line
+            .strip_prefix("- ")
+            .and_then(|parameter| parameter.split_once(':'))
+        {
+            let (description, next) = continued_text(lines, index + 1, parameter_indent, initial);
+            insert_first_non_empty(descriptions, name.trim(), description);
+            index = next;
+        } else {
+            index += 1;
+        }
     }
     index
 }
 
-fn parameter_descriptions(lines: &[(usize, &str)]) -> BTreeMap<String, String> {
-    let mut descriptions = BTreeMap::new();
-    let mut index = 0;
-    while index < lines.len() {
-        let (indent, line) = lines[index];
-        if let Some(parameter) = line.strip_prefix("- Parameter ") {
-            if let Some((name, initial)) = parameter.split_once(':') {
-                let (description, next) = continued_text(lines, index + 1, indent, initial);
-                insert_first_non_empty(&mut descriptions, name.trim(), description);
-                index = next;
-                continue;
-            }
-        } else if line == "- Parameters:" {
-            index += 1;
-            while index < lines.len() && lines[index].0 > indent {
-                let (parameter_indent, parameter_line) = lines[index];
-                if let Some((name, initial)) = parameter_line
-                    .strip_prefix("- ")
-                    .and_then(|parameter| parameter.split_once(':'))
-                {
-                    let (description, next) =
-                        continued_text(lines, index + 1, parameter_indent, initial);
-                    insert_first_non_empty(&mut descriptions, name.trim(), description);
-                    index = next;
-                } else {
-                    index += 1;
-                }
-            }
-            continue;
-        }
-        index += 1;
-    }
-    descriptions
-}
-
 fn continued_text(
-    lines: &[(usize, &str)],
+    lines: &[DocLine<'_>],
     mut index: usize,
     marker_indent: usize,
     initial: &str,
@@ -855,8 +873,8 @@ fn continued_text(
     if !initial.trim().is_empty() {
         parts.push(initial.trim());
     }
-    while index < lines.len() && lines[index].0 > marker_indent {
-        let continuation = lines[index].1.trim();
+    while index < lines.len() && lines[index].indent > marker_indent {
+        let continuation = lines[index].text;
         if !continuation.is_empty() {
             parts.push(continuation);
         }

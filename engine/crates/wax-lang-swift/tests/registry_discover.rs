@@ -53,8 +53,8 @@ fn discover_registry_details_extracts_direct_component_api_facts() {
             "status": "complete",
             "source_evidence": {
                 "path": "design-system/Sources/AcmeDesignSystem/RichComponents.swift",
-                "start_line": 14,
-                "end_line": 21
+                "start_line": 15,
+                "end_line": 22
             },
             "documentation": "A button used for important actions.",
             "signature": {
@@ -85,7 +85,7 @@ fn discover_registry_details_extracts_direct_component_api_facts() {
             "attachments": [{
                 "kind": "example",
                 "path": "design-system/Sources/AcmeDesignSystem/RichComponents.swift",
-                "content": "RichButton(tone: .quiet, disabled: false)",
+                "content": "RichButton(tone: .quiet, disabled: false)\n- Guidance: Example-only guidance.",
                 "language": "swift"
             }],
             "best_practices": [
@@ -108,13 +108,37 @@ fn discover_registry_details_resumes_swift_documentation_after_example_fence() -
 /// Example:
 /// ```swift
 /// DocumentedCard()
+/// - Guidance: Example guidance.
+/// - Parameter title: Example title.
+/// - Parameters:
+///   - subtitle: Example subtitle.
+/// - Deprecated: Example deprecation.
 /// ```
 /// Use on the home screen.
 /// - Example:
 /// DocumentedCard()
-/// - Guidance: Keep it concise.
-public func DocumentedCard() -> some View {
-    Text("Card")
+/// - Guidance: Keep it
+///   concise.
+/// - Parameter title: The visible title.
+public func DocumentedCard(title: String, subtitle: String) -> some View {
+    Text(title)
+}
+
+/**
+ * - Example:
+ * ````swift
+ * ```swift
+ * - Guidance: Still literal.
+ */
+/// Documentation after the block comment.
+public func UnclosedCard() -> some View {
+    Text("Unclosed")
+}
+
+/// A separate card.
+/// - Guidance: Keep it short.
+public func NextCard() -> some View {
+    Text("Next")
 }
 "#,
     )?;
@@ -125,7 +149,11 @@ public func DocumentedCard() -> some View {
         roots: vec!["Sources".to_owned()],
         registry: serde_json::from_value(serde_json::json!({
             "schema_version": 1,
-            "components": [{"id": "documented", "symbol": "DocumentedCard"}]
+            "components": [
+                {"id": "documented", "symbol": "DocumentedCard"},
+                {"id": "unclosed", "symbol": "UnclosedCard"},
+                {"id": "next", "symbol": "NextCard"}
+            ]
         }))
         .unwrap(),
     })
@@ -138,8 +166,42 @@ public func DocumentedCard() -> some View {
     );
     assert_eq!(
         details.attachments[0].content,
-        "DocumentedCard()\nDocumentedCard()"
+        concat!(
+            "DocumentedCard()\n",
+            "- Guidance: Example guidance.\n",
+            "- Parameter title: Example title.\n",
+            "- Parameters:\n",
+            "- subtitle: Example subtitle.\n",
+            "- Deprecated: Example deprecation.\n",
+            "DocumentedCard()"
+        )
     );
+    assert_eq!(details.best_practices.len(), 1);
+    assert_eq!(details.best_practices[0].description, "Keep it concise.");
+    assert!(details.deprecation.is_none());
+    let parameters = &details.signature.as_ref().unwrap().parameters;
+    assert_eq!(
+        parameters[0].description.as_deref(),
+        Some("The visible title.")
+    );
+    assert!(parameters[1].description.is_none());
+
+    let unclosed = result.document.components[1].details.as_ref().unwrap();
+    assert_eq!(
+        unclosed.attachments[0].content,
+        "```swift\n- Guidance: Still literal."
+    );
+    assert_eq!(
+        unclosed.documentation.as_deref(),
+        Some("Documentation after the block comment.")
+    );
+    assert!(unclosed.best_practices.is_empty());
+
+    let next = result.document.components[2].details.as_ref().unwrap();
+    assert_eq!(next.documentation.as_deref(), Some("A separate card."));
+    assert_eq!(next.best_practices.len(), 1);
+    assert_eq!(next.best_practices[0].description, "Keep it short.");
+    assert!(next.attachments.is_empty());
     Ok(())
 }
 

@@ -61,8 +61,8 @@ fn discover_registry_details_extracts_direct_component_api_facts() {
             "status": "complete",
             "source_evidence": {
                 "path": "design-system/src/rich.tsx",
-                "start_line": 24,
-                "end_line": 26
+                "start_line": 27,
+                "end_line": 29
             },
             "documentation": "A button used for important actions.",
             "signature": {
@@ -362,6 +362,39 @@ export function Button() {
         details.documentation.as_deref(),
         Some("Shows a button.\nUse in toolbars.\nUse in dialogs too.")
     );
+    Ok(())
+}
+
+#[test]
+fn discover_registry_details_ignores_jsdoc_tag_lookalikes() -> io::Result<()> {
+    let details = discover_documented_button(
+        r#"/** Shows a button.
+ * @guidance Prefer concise labels
+ * when space is limited.
+ * @guidanceExtra Ignore this rule.
+ * Ignore this continuation too.
+ * @deprecatedSince 4.0
+ * @exampleExtra <Ignore />
+ * <IgnoreContinuation />
+ * @example <Button />
+ */
+export function Button() {
+    return <button />;
+}
+"#,
+    )?;
+
+    assert_eq!(
+        details
+            .best_practices
+            .iter()
+            .map(|rule| rule.description.as_str())
+            .collect::<Vec<_>>(),
+        ["Prefer concise labels when space is limited."]
+    );
+    assert_eq!(details.documentation.as_deref(), Some("Shows a button."));
+    assert!(details.deprecation.is_none());
+    assert_eq!(details.attachments[0].content, "<Button />");
     Ok(())
 }
 
