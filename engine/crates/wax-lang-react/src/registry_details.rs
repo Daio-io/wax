@@ -925,19 +925,12 @@ fn resolve_registry_module(path: &Path, known_files: &BTreeSet<PathBuf>) -> Opti
 fn definition_type(
     parsed: &ParsedReactModule,
     ty: &TsType,
-    imports: &ImportPackages,
     definitions: &DefinitionObjects<'_>,
 ) -> Option<PropsDefinition> {
     let TsType::TsTypeRef(reference) = unparenthesized_type(ty) else {
         return None;
     };
-    let ident = definition_objects::definition_reference(reference.type_params.as_deref())?;
-    definitions.evaluate(parsed, ident).or_else(|| {
-        react_base_reference(imports, ty)
-            .is_none()
-            .then(|| definitions.unresolved_import(parsed, ident))
-            .flatten()
-    })
+    definitions.evaluate(parsed, reference.type_params.as_deref())
 }
 
 fn collect_props_definitions(
@@ -953,7 +946,7 @@ fn collect_props_definitions(
             };
             Some((
                 alias.id.to_id(),
-                definition_type(parsed, &alias.type_ann, imports, sources.definitions)?,
+                definition_type(parsed, &alias.type_ann, sources.definitions)?,
             ))
         })
         .collect();
@@ -986,14 +979,9 @@ fn collect_props_definitions(
                 parameters.push(inherited_parameter(parsed, base.span, "react"));
                 continue;
             }
-            let evaluated = definition_objects::definition_reference(base.type_args.as_deref())
-                .and_then(|ident| {
-                    sources.definitions.evaluate(parsed, ident).or_else(|| {
-                        name.is_none()
-                            .then(|| sources.definitions.unresolved_import(parsed, ident))
-                            .flatten()
-                    })
-                });
+            let evaluated = sources
+                .definitions
+                .evaluate(parsed, base.type_args.as_deref());
             let definition = evaluated.as_ref().or_else(|| match base.expr.as_ref() {
                 Expr::Ident(ident) if base.type_args.is_none() => {
                     definition_aliases.get(&ident.to_id())
@@ -1289,7 +1277,7 @@ fn signature_facts(
     let type_text = parsed
         .source_slice_from_span(props_type.span())
         .map(|text| text.trim().to_owned());
-    if let Some(definition) = definition_type(parsed, props_type, imports, sources.definitions) {
+    if let Some(definition) = definition_type(parsed, props_type, sources.definitions) {
         return (type_text, definition.parameters, definition.gaps);
     }
     let ident = match props_type {
@@ -1529,9 +1517,7 @@ fn intersection_facts(
                 parameters_from_members(parsed, &literal.members, imports, enum_values),
                 Vec::new(),
             )
-        } else if let Some(definition) =
-            definition_type(parsed, member, imports, sources.definitions)
-        {
+        } else if let Some(definition) = definition_type(parsed, member, sources.definitions) {
             (definition.parameters, definition.gaps)
         } else if let Some(id) = imported_type_id(member)
             && let Some(definition) = props.get(&id)

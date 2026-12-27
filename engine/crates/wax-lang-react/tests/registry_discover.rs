@@ -5406,6 +5406,7 @@ fn discovers_props_from_a_same_file_definition_object() -> io::Result<()> {
 const defs = {
   size: { type: 'enum', values: sizes, default: 'small' },
   tone: { type: 'enum', values: ['solid', 'soft'] as const },
+  mixed: { type: 'enum', values: [1, '1', 2, true, false, true] },
   enabled: { type: 'boolean', required: true },
   label: { type: 'string', responsive: true },
   count: { type: 'number', default: -2 },
@@ -5425,6 +5426,10 @@ export function Button(props: Props) { return <button />; }"#,
             {
                 "name": "tone", "type_kind": "enum", "type_text": "\"solid\" | \"soft\"",
                 "allowed_values": ["solid", "soft"], "required": false
+            },
+            {
+                "name": "mixed", "type_kind": "enum", "type_text": "1 | \"1\" | 2 | true | false",
+                "allowed_values": ["1", "2", "true", "false"], "required": false
             },
             {"name": "enabled", "type_kind": "boolean", "type_text": "boolean", "required": true},
             {"name": "label", "type_kind": "string", "type_text": "string", "required": false},
@@ -5551,8 +5556,10 @@ fn keeps_resolved_props_when_definition_imports_are_unavailable() -> io::Result<
 import { shared, sizes } from '../outside';
 const defs = {
   enabled: { type: 'boolean' },
+  stale: { type: 'string', default: 'old', required: true },
   ...shared,
   size: { type: 'enum', values: sizes },
+  enabled: { type: 'number' },
   label: { type: 'string' },
 };
 type Props = Anything<typeof externalDefs> & Anything<typeof defs>;
@@ -5571,6 +5578,10 @@ export const sizes = ['small', 'large'];"#,
             .collect::<Vec<_>>(),
         ["enabled", "label"]
     );
+    assert_eq!(
+        parameters[0].type_kind,
+        Some(RegistryParameterTypeKind::Number)
+    );
     let gaps: Vec<_> = details
         .field_gaps
         .iter()
@@ -5579,7 +5590,8 @@ export const sizes = ['small', 'large'];"#,
     assert_eq!(gaps.len(), 3);
     assert!(
         gaps.iter()
-            .any(|reason| reason.contains("definition object `externalDefs`")),
+            .any(|reason| reason
+                .contains("props intersection member `Anything<typeof externalDefs>`")),
         "{gaps:?}"
     );
     assert!(
@@ -5638,7 +5650,7 @@ export function Button(props: Props) { return <button />; }"#,
 }
 
 #[test]
-fn keeps_reachable_entries_when_definition_spreads_are_cyclic() -> io::Result<()> {
+fn keeps_entries_after_a_cyclic_spread() -> io::Result<()> {
     let details = discover_documented_button(
         r#"const defs = { enabled: { type: 'boolean' }, ...shared };
 const shared = { ...defs, label: { type: 'string' } };
@@ -5651,7 +5663,7 @@ export function Button(props: Props) { return <button />; }"#,
             .iter()
             .map(|p| p.name.as_str())
             .collect::<Vec<_>>(),
-        ["enabled", "label"]
+        ["label"]
     );
     assert_eq!(details.field_gaps.len(), 1);
     assert!(
@@ -5683,5 +5695,192 @@ export function Button(props: Props) { return <button />; }"#,
     assert_eq!(parameters.len(), 1);
     assert_eq!(parameters[0].name, "label");
     assert!(details.field_gaps.is_empty());
+    Ok(())
+}
+
+#[test]
+fn keeps_existing_props_facts_when_the_typeof_import_is_opaque() -> io::Result<()> {
+    let imports = "import { VariantProps } from 'class-variance-authority';\n\
+                   import { buttonVariants } from '@/variants';\n";
+    let inherited = discover_documented_button(&format!(
+        "{imports}
+interface Props extends VariantProps<typeof buttonVariants> {{ count: number }}
+export function Button(props: Props) {{ return <button />; }}"
+    ))?;
+    let parameters = inherited.signature.unwrap().parameters;
+    assert_eq!(parameters.len(), 1);
+    assert_eq!(parameters[0].name, "count");
+    assert_eq!(parameters[0].type_kind, None);
+    assert_eq!(inherited.field_gaps.len(), 1);
+    assert_eq!(
+        inherited.field_gaps[0].reason,
+        "props type `Props` inherits fields that require type resolution"
+    );
+
+    let direct = discover_documented_button(&format!(
+        "{imports}
+export function Button(props: VariantProps<typeof buttonVariants>) {{ return <button />; }}"
+    ))?;
+    let parameters = direct.signature.unwrap().parameters;
+    assert_eq!(parameters.len(), 1);
+    assert_eq!(parameters[0].name, "props");
+    assert_eq!(
+        parameters[0].package.as_deref(),
+        Some("class-variance-authority")
+    );
+    assert!(direct.field_gaps.is_empty());
+    Ok(())
+}
+
+#[test]
+fn invalidates_overridden_parameters_through_nested_definition_spreads() -> io::Result<()> {
+    let details = discover_documented_button(
+        r#"import { externalSizes, responsive } from 'external-package';
+const base = {
+  size: { type: 'enum', values: ['1', '2'], default: '1' },
+  width: { type: 'number', default: 100 },
+  enabled: { type: 'boolean' },
+};
+const shared = {
+  size: { type: 'enum', values: externalSizes, default: '9' },
+  width: { type: 'string', ...responsive },
+};
+const left = { ...shared };
+const right = { ...shared };
+const defs = { ...base, ...left, ...right, label: { type: 'string' } };
+type Props = Anything<typeof defs>;
+export function Button(props: Props) { return <button />; }"#,
+    )?;
+    let parameters = details.signature.unwrap().parameters;
+    assert_eq!(
+        parameters
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        ["enabled", "label"]
+    );
+    let gaps: Vec<_> = details
+        .field_gaps
+        .iter()
+        .map(|gap| gap.reason.as_str())
+        .collect();
+    assert_eq!(
+        gaps,
+        [
+            "definition object `shared` entry `size` requires value resolution",
+            "definition object `shared` entry `width` requires value resolution",
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn resolves_star_exports_with_cycles_and_explicit_export_precedence() -> io::Result<()> {
+    let details = discover_button_with_sources(
+        r#"import { defs, shared, sizes } from './props';
+const own = { ...shared, size: { type: 'enum', values: sizes } };
+type Props = Shape<typeof defs> & Shape<typeof own>;
+export function Button(props: Props) { return <button />; }"#,
+        &[
+            (
+                "src/props/index.ts",
+                r#"
+export * from '../barrel';
+export * from '../definitions';
+export { selected as defs } from '../definitions';
+"#,
+            ),
+            (
+                "src/barrel.ts",
+                "export * from './props'; export * from './definitions';",
+            ),
+            (
+                "src/definitions.ts",
+                r#"
+export const defs = { ignored: { type: 'number' } };
+export const selected = { label: { type: 'string' } };
+export const shared = { enabled: { type: 'boolean' } };
+export const sizes = ['small', 'large'];
+"#,
+            ),
+        ],
+    )?;
+    let parameters = details.signature.unwrap().parameters;
+    assert_eq!(
+        parameters
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        ["label", "enabled", "size"]
+    );
+    assert_eq!(parameters[2].allowed_values, ["small", "large"]);
+    assert!(details.field_gaps.is_empty());
+    Ok(())
+}
+
+#[test]
+fn skips_ambiguous_names_and_defaults_from_star_exports() -> io::Result<()> {
+    let details = discover_button_with_sources(
+        r#"import defaultDefs, { shared } from './props';
+const defs = { ...shared, ...defaultDefs, label: { type: 'string' } };
+export function Button(props: Shape<typeof defs>) { return <button />; }"#,
+        &[
+            (
+                "src/props.ts",
+                "export * from './one'; export * from './two';",
+            ),
+            (
+                "src/one.ts",
+                "export const shared = { one: { type: 'string' } }; export default shared;",
+            ),
+            (
+                "src/two.ts",
+                "export const shared = { two: { type: 'string' } };",
+            ),
+        ],
+    )?;
+    let parameters = details.signature.unwrap().parameters;
+    assert_eq!(parameters.len(), 1);
+    assert_eq!(parameters[0].name, "label");
+    let gaps: Vec<_> = details
+        .field_gaps
+        .iter()
+        .map(|gap| gap.reason.as_str())
+        .collect();
+    assert_eq!(
+        gaps,
+        [
+            "definition object `defs` spread `shared` requires value resolution",
+            "definition object `defs` spread `defaultDefs` requires value resolution",
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn explicit_namespace_export_shadows_definition_from_star_export() -> io::Result<()> {
+    let details = discover_button_with_sources(
+        r#"import { shared } from './props';
+const defs = { ...shared, label: { type: 'string' } };
+export function Button(props: Shape<typeof defs>) { return <button />; }"#,
+        &[
+            (
+                "src/props.ts",
+                "export * as shared from './one'; export * from './one';",
+            ),
+            (
+                "src/one.ts",
+                "export const shared = { extra: { type: 'string' } };",
+            ),
+        ],
+    )?;
+    let parameters = details.signature.unwrap().parameters;
+    assert_eq!(parameters.len(), 1);
+    assert_eq!(parameters[0].name, "label");
+    assert_eq!(details.field_gaps.len(), 1);
+    assert_eq!(
+        details.field_gaps[0].reason,
+        "definition object `defs` spread `shared` requires value resolution"
+    );
     Ok(())
 }

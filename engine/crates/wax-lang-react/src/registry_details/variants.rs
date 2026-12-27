@@ -191,7 +191,7 @@ fn variant_entry_name(parsed: &ParsedReactModule, entry: &PropOrSpread) -> Strin
         .to_owned()
 }
 
-fn property_name(property: &Prop) -> Option<String> {
+pub(super) fn property_name(property: &Prop) -> Option<String> {
     let key = match property {
         Prop::Shorthand(ident) => return Some(ident.sym.to_string()),
         Prop::Assign(property) => return Some(property.key.sym.to_string()),
