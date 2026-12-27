@@ -11,7 +11,8 @@ use crate::config::waxrc::{LanguageEntry, LanguageRegistrySource, load_waxrc};
 use crate::global_state::load_global_state;
 use crate::paths::WaxHome;
 use crate::registry_cache::{
-    RegistryCache, RegistryCacheError, RegistryReadPolicy, RegistrySnapshot, RegistrySourceSpec,
+    RegistryCache, RegistryCacheError, RegistryDigestLookup, RegistryReadPolicy, RegistrySnapshot,
+    RegistrySourceSpec,
 };
 use crate::registry_memory::{resolve_remembered_registry, show_remembered_design_system};
 
@@ -465,7 +466,7 @@ fn resolve_source(
 ) -> Result<Vec<RegistrySnapshot>, RegistryLookupError> {
     let cache = lookup_cache(options)?;
     if let Some(digest) = digest {
-        return cache
+        let outcome = cache
             .resolve_digest(
                 source,
                 options.language.as_ref(),
@@ -473,8 +474,17 @@ fn resolve_source(
                 options.offline,
                 pinned,
             )
-            .map_err(map_cache_error)?
-            .ok_or_else(|| digest_mismatch(digest));
+            .map_err(map_cache_error)?;
+        return match outcome {
+            RegistryDigestLookup::Verified(snapshots) => Ok(snapshots),
+            RegistryDigestLookup::Unverified => Err(digest_mismatch(digest)),
+            RegistryDigestLookup::Ambiguous => Err(RegistryLookupError::new(
+                RegistryLookupErrorCode::SnapshotMismatch,
+                format!(
+                    "requested snapshot digest `{digest}` matches multiple registry identities"
+                ),
+            )),
+        };
     }
     cache
         .resolve(

@@ -94,6 +94,12 @@ pub struct RegistrySnapshot {
     pub document: RegistryDocument,
 }
 
+pub(crate) enum RegistryDigestLookup {
+    Verified(Vec<RegistrySnapshot>),
+    Unverified,
+    Ambiguous,
+}
+
 /// Cache for immutable registry blobs and selected source records.
 #[derive(Debug, Clone)]
 pub struct RegistryCache {
@@ -174,9 +180,11 @@ impl RegistryCache {
         digest: &str,
         offline: bool,
         pinned: &[RegistrySnapshotRef],
-    ) -> Result<Option<Vec<RegistrySnapshot>>, RegistryCacheError> {
-        let selection = self.load_selection_record(&source.selection_identity())?;
-        if selection.is_none() && offline && pinned.is_empty() {
+    ) -> Result<RegistryDigestLookup, RegistryCacheError> {
+        let identity = source.selection_identity();
+        let selection = self.load_selection_record(&identity)?;
+        let unselected = selection.is_none() && pinned.is_empty();
+        if unselected && offline {
             return Err(RegistryCacheError::OfflineCacheMiss {
                 identity: source.identity(),
             });
@@ -199,7 +207,9 @@ impl RegistryCache {
             .collect();
         if !current.is_empty() {
             if pinned.is_empty() {
-                return self.load_references(&current).map(Some);
+                return self
+                    .load_references(&current)
+                    .map(RegistryDigestLookup::Verified);
             }
             let mut snapshots = Vec::new();
             for expected in current {
@@ -211,48 +221,65 @@ impl RegistryCache {
                     },
                 )?);
             }
-            return Ok(Some(snapshots));
+            return Ok(RegistryDigestLookup::Verified(snapshots));
         }
 
+        // Prefer the newest recorded full reference when only the Git commit differs.
+        let mut history = selection
+            .snapshots
+            .iter()
+            .chain(selection.history.iter().rev())
+            .filter(|reference| matches(reference));
+        if let Some(expected) = history.next() {
+            if history.any(|reference| {
+                !same_registry(expected, reference) || expected.extra != reference.extra
+            }) {
+                return Ok(RegistryDigestLookup::Ambiguous);
+            }
+            return self
+                .resolve(
+                    source,
+                    &RegistryReadPolicy {
+                        offline,
+                        expected_snapshot: Some(expected.clone()),
+                    },
+                )
+                .map(RegistryDigestLookup::Verified);
+        }
+
+        if offline || !wax_contract::valid_sha256(digest) {
+            return Ok(RegistryDigestLookup::Unverified);
+        }
+        // Independently reproduce the requested bytes without replacing the selection.
         let in_scope = |reference: &RegistrySnapshotRef| {
             selected.is_empty()
                 || selected
                     .iter()
                     .any(|current| same_registry(current, reference))
         };
-        let mut history = selection
-            .history
+        let fetched = self.fetch_snapshots(source)?;
+        let mut matching = fetched
             .iter()
-            .chain(&selection.snapshots)
-            .filter(|reference| matches(reference) && in_scope(reference));
-        match (history.next(), history.next()) {
-            (Some(expected), None) => {
-                return self
-                    .resolve(
-                        source,
-                        &RegistryReadPolicy {
-                            offline,
-                            expected_snapshot: Some(expected.clone()),
-                        },
-                    )
-                    .map(Some);
-            }
-            (Some(_), Some(_)) => return Ok(None),
-            _ => {}
-        }
-
-        if offline || !wax_contract::valid_sha256(digest) {
-            return Ok(None);
-        }
-        // Independently reproduce the requested bytes without replacing the selection.
-        let mut fetched = self
-            .fetch_snapshots(source)?
-            .into_iter()
             .filter(|snapshot| matches(&snapshot.reference) && in_scope(&snapshot.reference));
-        match (fetched.next(), fetched.next()) {
-            (Some(snapshot), None) => Ok(Some(vec![snapshot])),
-            _ => Ok(None),
+        let snapshot = match (matching.next(), matching.next()) {
+            (None, _) => return Ok(RegistryDigestLookup::Unverified),
+            (Some(_), Some(_)) => return Ok(RegistryDigestLookup::Ambiguous),
+            (Some(snapshot), None) => snapshot,
+        };
+        if unselected {
+            let _lock = self.acquire_selection_lock(&identity)?;
+            if self.load_selection_record(&identity)?.is_none() {
+                self.write_selection(
+                    &identity,
+                    fetched
+                        .iter()
+                        .map(|snapshot| snapshot.reference.clone())
+                        .collect(),
+                    SelectionRecord::default(),
+                )?;
+            }
         }
+        Ok(RegistryDigestLookup::Verified(vec![snapshot.clone()]))
     }
 
     fn fetch_expected(
@@ -356,7 +383,7 @@ impl RegistryCache {
     ) -> Result<Vec<RegistrySnapshot>, E> {
         let identity = source.selection_identity();
         let _lock = self.acquire_selection_lock(&identity)?;
-        let previous = self.load_selection_record(&identity)?.unwrap_or_default();
+        let previous = self.selection_before_refresh(&identity)?;
         let snapshots = self.fetch_snapshots(source)?;
         persist(&snapshots)?;
         self.write_selection(
@@ -572,9 +599,7 @@ impl RegistryCache {
         source: &RegistrySourceSpec,
         selection_identity: &str,
     ) -> Result<Vec<RegistrySnapshot>, RegistryCacheError> {
-        let previous = self
-            .load_selection_record(selection_identity)?
-            .unwrap_or_default();
+        let previous = self.selection_before_refresh(selection_identity)?;
         let snapshots = self.fetch_snapshots(source)?;
         self.write_selection(
             selection_identity,
@@ -1011,6 +1036,17 @@ impl RegistryCache {
         Ok(self
             .load_selection_record(identity)?
             .map(|selection| selection.snapshots))
+    }
+
+    fn selection_before_refresh(
+        &self,
+        identity: &str,
+    ) -> Result<SelectionRecord, RegistryCacheError> {
+        match self.load_selection_record(identity) {
+            Ok(selection) => Ok(selection.unwrap_or_default()),
+            Err(RegistryCacheError::InvalidSelection { .. }) => Ok(SelectionRecord::default()),
+            Err(error) => Err(error),
+        }
     }
 
     fn load_selection_record(
