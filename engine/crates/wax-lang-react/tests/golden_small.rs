@@ -1121,6 +1121,70 @@ fn configured_root_import_requires_a_unique_subpath_export_of_the_same_binding()
 }
 
 #[test]
+fn configured_root_rename_resolves_to_the_registered_subpath_binding() {
+    use wax_contract::{CalleeOrigin, MatchStatus, ResolutionEvidence, ResolutionEvidenceKind};
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::create_dir(root.join("design-system")).unwrap();
+    for (path, source) in [
+        (
+            "src/App.tsx",
+            "import { Action } from '@acme/ui'; export const App = () => <Action />;",
+        ),
+        (
+            "design-system/index.ts",
+            "export { Badge as Action } from './badge';",
+        ),
+        (
+            "design-system/badge.tsx",
+            "export const Badge = () => <span />;",
+        ),
+        (
+            "design-system/registry.json",
+            r#"{"schema_version":1,"components":[{"id":"ui.badge","symbol":"Badge","package":"@acme/ui/badge"}]}"#,
+        ),
+    ] {
+        std::fs::write(root.join(path), source).unwrap();
+    }
+    let mut request = scan_request(root, "renamed-root-export");
+    request.config["roots"] = serde_json::json!(["src", "design-system"]);
+    request.config["packages"] = serde_json::json!({
+        "@acme/ui": {
+            "exports": {
+                ".": "design-system/index.ts",
+                "./badge": "design-system/badge.tsx"
+            }
+        }
+    });
+
+    let facts = ReactLanguage::new().scan(&request).unwrap();
+    let site = facts
+        .usage_sites
+        .iter()
+        .find(|site| site.symbol == "Action")
+        .unwrap();
+    assert_eq!(
+        (
+            site.registry_symbol.as_deref(),
+            site.match_status,
+            site.callee_origin,
+            &site.resolution_evidence
+        ),
+        (
+            Some("Badge"),
+            MatchStatus::Resolved,
+            CalleeOrigin::Registry,
+            &ResolutionEvidence {
+                kind: ResolutionEvidenceKind::RegistryPackageMatch,
+                package: Some("@acme/ui".to_owned()),
+            }
+        )
+    );
+}
+
+#[test]
 fn a_path_alias_cannot_supply_package_export_proof() {
     use wax_contract::{CalleeOrigin, MatchStatus, ResolutionEvidence, ResolutionEvidenceKind};
 

@@ -187,11 +187,19 @@ impl ReactModuleGraph {
         {
             return false;
         }
-        resolver
-            .resolve_package(subpath, &import.imported_symbol)
-            .and_then(|module| self.resolve_export(&module, name))
-            .as_ref()
-            == Some(resolved)
+        let exports_binding = |symbol, export_name| {
+            resolver
+                .resolve_package(subpath, symbol)
+                .and_then(|module| self.resolve_export(&module, export_name))
+                .as_ref()
+                == Some(resolved)
+        };
+        exports_binding(&import.imported_symbol, name)
+            || (name != &resolved.symbol
+                && exports_binding(
+                    &ImportedSymbol::Named(resolved.symbol.clone()),
+                    &resolved.symbol,
+                ))
     }
 
     /// Resolves one export name to a source module and symbol.
