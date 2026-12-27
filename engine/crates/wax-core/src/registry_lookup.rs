@@ -11,7 +11,8 @@ use crate::config::waxrc::{LanguageEntry, LanguageRegistrySource, load_waxrc};
 use crate::global_state::load_global_state;
 use crate::paths::WaxHome;
 use crate::registry_cache::{
-    RegistryCache, RegistryCacheError, RegistryReadPolicy, RegistrySnapshot, RegistrySourceSpec,
+    RegistryCache, RegistryCacheError, RegistryDigestLookup, RegistryReadPolicy, RegistrySnapshot,
+    RegistrySourceSpec,
 };
 use crate::registry_memory::{resolve_remembered_registry, show_remembered_design_system};
 
@@ -49,6 +50,32 @@ pub struct RegistryLookupOptions {
 pub fn resolve_lookup_snapshots(
     options: &RegistryLookupOptions,
 ) -> Result<Vec<RegistrySnapshot>, RegistryLookupError> {
+    resolve_lookup(options, None)
+}
+
+/// Resolves a digest against the selected registry's immutable references.
+///
+/// # Errors
+///
+/// Returns a typed lookup error when the digest cannot be verified for the
+/// selected source, or when the verified snapshot cannot be loaded.
+pub fn resolve_lookup_snapshots_by_digest(
+    options: &RegistryLookupOptions,
+    digest: &str,
+) -> Result<Vec<RegistrySnapshot>, RegistryLookupError> {
+    if let Some(snapshot) = &options.snapshot {
+        if snapshot.digest != digest {
+            return Err(digest_mismatch(digest));
+        }
+        return resolve_lookup_snapshots(options);
+    }
+    resolve_lookup(options, Some(digest))
+}
+
+fn resolve_lookup(
+    options: &RegistryLookupOptions,
+    digest: Option<&str>,
+) -> Result<Vec<RegistrySnapshot>, RegistryLookupError> {
     if options
         .selector
         .as_deref()
@@ -56,7 +83,7 @@ pub fn resolve_lookup_snapshots(
     {
         return resolve_public_lookup_snapshots(
             options,
-            options.snapshot.as_ref().map(|s| s.digest.as_str()),
+            digest.or_else(|| options.snapshot.as_ref().map(|s| s.digest.as_str())),
         );
     }
     let repo_files = discover_repo_files(&options.repo_root);
@@ -85,12 +112,12 @@ pub fn resolve_lookup_snapshots(
             .filter_map(|entry| lock.registries.get(&entry.id).map(|locked| (entry, locked)))
             .collect();
         if !matching_app_entries.is_empty() {
-            return resolve_app_entries(options, &matching_app_entries);
+            return resolve_app_entries(options, &matching_app_entries, digest);
         }
     }
 
     if let Some(selector) = options.selector.as_deref()
-        && let Some(snapshots) = resolve_remembered_selector(options, selector)?
+        && let Some(snapshots) = resolve_remembered_selector(options, selector, digest)?
     {
         return Ok(snapshots);
     }
@@ -104,19 +131,16 @@ pub fn resolve_lookup_snapshots(
         if (options.selector.is_none() && !waxrc.design_systems.is_empty())
             || publisher_id.is_some()
         {
-            return lookup_cache(options)?
-                .resolve(
-                    &RegistrySourceSpec::PublisherRepository {
-                        root: options.repo_root.clone(),
-                        system_id: publisher_id,
-                        language: options.language.clone(),
-                    },
-                    &RegistryReadPolicy {
-                        offline: options.offline,
-                        expected_snapshot: options.snapshot.clone(),
-                    },
-                )
-                .map_err(map_cache_error);
+            return resolve_source(
+                options,
+                &RegistrySourceSpec::PublisherRepository {
+                    root: options.repo_root.clone(),
+                    system_id: publisher_id,
+                    language: options.language.clone(),
+                },
+                digest,
+                &[],
+            );
         }
     }
 
@@ -126,12 +150,13 @@ pub fn resolve_lookup_snapshots(
             "registry lookup outside app or publisher context requires a selector",
         ));
     };
-    resolve_explicit_source(options, selector)
+    resolve_explicit_source(options, selector, digest)
 }
 
 fn resolve_remembered_selector(
     options: &RegistryLookupOptions,
     selector: &str,
+    digest: Option<&str>,
 ) -> Result<Option<Vec<RegistrySnapshot>>, RegistryLookupError> {
     let Some(remembered) = load_remembered_for_selector(options, Some(selector))? else {
         return Ok(None);
@@ -171,18 +196,10 @@ fn resolve_remembered_selector(
             &local_source
         }
     };
-    let cache = lookup_cache(options)?;
-    let mut snapshots = if let Some(expected) = &options.snapshot {
-        cache
-            .resolve(
-                source,
-                &RegistryReadPolicy {
-                    offline: options.offline,
-                    expected_snapshot: Some(expected.clone()),
-                },
-            )
-            .map_err(map_cache_error)?
+    let mut snapshots = if digest.is_some() || options.snapshot.is_some() {
+        resolve_source(options, source, digest, &remembered.snapshots)?
     } else if !remembered.snapshots.is_empty() {
+        let cache = lookup_cache(options)?;
         let mut pinned = Vec::new();
         for expected in remembered.snapshots.iter().filter(|snapshot| {
             options
@@ -204,15 +221,7 @@ fn resolve_remembered_selector(
         }
         pinned
     } else {
-        cache
-            .resolve(
-                source,
-                &RegistryReadPolicy {
-                    offline: options.offline,
-                    expected_snapshot: None,
-                },
-            )
-            .map_err(map_cache_error)?
+        resolve_source(options, source, None, &[])?
     };
     if let Some(language) = &options.language {
         snapshots.retain(|snapshot| &snapshot.reference.language == language);
@@ -286,10 +295,14 @@ fn app_selector_matches(
 fn resolve_app_entries(
     options: &RegistryLookupOptions,
     entries: &[(&LanguageEntry, &LockedRegistry)],
+    digest: Option<&str>,
 ) -> Result<Vec<RegistrySnapshot>, RegistryLookupError> {
     let cache = lookup_cache(options)?;
     let mut snapshots = Vec::new();
     for (entry, locked) in entries {
+        if digest.is_some_and(|digest| digest != locked.sha256) {
+            continue;
+        }
         let source = app_source_spec(&options.repo_root, entry, locked)?;
         let expected = app_snapshot_ref(entry, locked, &source);
         reject_conflicting_request(options, &expected, entry)?;
@@ -315,6 +328,11 @@ fn resolve_app_entries(
             None => cache.resolve(&source, &policy).map_err(map_cache_error)?,
         };
         snapshots.append(&mut resolved);
+    }
+    if let Some(digest) = digest
+        && snapshots.is_empty()
+    {
+        return Err(digest_mismatch(digest));
     }
     Ok(snapshots)
 }
@@ -429,6 +447,7 @@ fn reject_conflicting_request(
 fn resolve_explicit_source(
     options: &RegistryLookupOptions,
     selector: &str,
+    digest: Option<&str>,
 ) -> Result<Vec<RegistrySnapshot>, RegistryLookupError> {
     let mut source =
         RegistrySourceSpec::parse_for_repo(selector, options.language.clone(), &options.repo_root)
@@ -436,15 +455,55 @@ fn resolve_explicit_source(
     if let Some(tag) = &options.tag {
         source = source.with_tag(tag.clone()).map_err(map_cache_error)?;
     }
-    lookup_cache(options)?
+    resolve_source(options, &source, digest, &[])
+}
+
+fn resolve_source(
+    options: &RegistryLookupOptions,
+    source: &RegistrySourceSpec,
+    digest: Option<&str>,
+    pinned: &[RegistrySnapshotRef],
+) -> Result<Vec<RegistrySnapshot>, RegistryLookupError> {
+    let cache = lookup_cache(options)?;
+    if let Some(digest) = digest {
+        let outcome = cache
+            .resolve_digest(
+                source,
+                options.language.as_ref(),
+                digest,
+                options.offline,
+                pinned,
+            )
+            .map_err(map_cache_error)?;
+        return match outcome {
+            RegistryDigestLookup::Verified(snapshots) => Ok(snapshots),
+            RegistryDigestLookup::Unverified => Err(digest_mismatch(digest)),
+            RegistryDigestLookup::Ambiguous => Err(RegistryLookupError::new(
+                RegistryLookupErrorCode::SnapshotMismatch,
+                format!(
+                    "requested snapshot digest `{digest}` matches multiple registry identities"
+                ),
+            )),
+        };
+    }
+    cache
         .resolve(
-            &source,
+            source,
             &RegistryReadPolicy {
                 offline: options.offline,
                 expected_snapshot: options.snapshot.clone(),
             },
         )
         .map_err(map_cache_error)
+}
+
+fn digest_mismatch(digest: &str) -> RegistryLookupError {
+    RegistryLookupError::new(
+        RegistryLookupErrorCode::SnapshotMismatch,
+        format!(
+            "requested snapshot digest `{digest}` could not be verified for the selected source"
+        ),
+    )
 }
 
 fn lookup_cache(options: &RegistryLookupOptions) -> Result<RegistryCache, RegistryLookupError> {

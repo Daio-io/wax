@@ -934,3 +934,38 @@ fn relative_publisher_directories_are_scoped_to_each_repo() {
         lookup("beta")[0].reference.digest
     );
 }
+
+#[test]
+fn online_digest_lookup_reproduces_bytes_without_selecting_them() {
+    use wax_core::registry_lookup::resolve_lookup_snapshots_by_digest;
+
+    let root = TestDir::new("digest-reproduction");
+    let registry = root.0.join("react.json");
+    let original = br#"{"schema_version":1,"language":"react","components":[{"id":"button","symbol":"OldButton"}]}"#;
+    let newer = br#"{"schema_version":1,"language":"react","components":[{"id":"button","symbol":"NewButton"}]}"#;
+    fs::write(&registry, original).unwrap();
+    let mut options = RegistryLookupOptions {
+        repo_root: root.0.clone(),
+        selector: Some("./react.json".into()),
+        language: None,
+        tag: None,
+        snapshot: None,
+        offline: false,
+        state_path: Some(root.0.join("home/state.json")),
+    };
+    let selected = resolve_lookup_snapshots(&options).unwrap();
+    fs::write(&registry, newer).unwrap();
+
+    let digest = sha256_hex(newer);
+    let verified = resolve_lookup_snapshots_by_digest(&options, &digest).unwrap();
+    assert_eq!(verified[0].document.components[0].symbol, "NewButton");
+    assert_eq!(verified[0].reference.source, selected[0].reference.source);
+    options.offline = true;
+    assert_eq!(resolve_lookup_snapshots(&options).unwrap(), selected);
+    assert_eq!(
+        resolve_lookup_snapshots_by_digest(&options, &digest)
+            .unwrap_err()
+            .code,
+        RegistryLookupErrorCode::SnapshotMismatch
+    );
+}

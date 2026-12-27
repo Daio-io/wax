@@ -6,11 +6,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 
-use wax_contract::{LanguageId, RegistryError, RegistrySnapshotRef};
+use wax_contract::{LanguageId, RegistryError, RegistryLookupErrorCode, RegistrySnapshotRef};
 use wax_core::digest::sha256_hex;
+use wax_core::paths::WaxHome;
 use wax_core::registry_cache::{
     RegistryCache, RegistryCacheError, RegistryReadPolicy, RegistrySourceSpec,
 };
+
+use wax_core::registry_lookup::{RegistryLookupOptions, resolve_lookup_snapshots_by_digest};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -1020,4 +1023,295 @@ fn expected_snapshot_mismatch_does_not_advance_selection() {
         selection_after, selection_before,
         "locked-snapshot miss must not rewrite the selected record"
     );
+}
+
+fn git_digest_lookup(
+    fixture: &GitFixture,
+) -> (RegistryCache, RegistrySourceSpec, RegistryLookupOptions) {
+    let home = WaxHome::new(fixture._root.0.join("wax-home"));
+    let cache = RegistryCache::open(home.registry_cache_dir());
+    let url = fixture.remote.display().to_string();
+    let source = RegistrySourceSpec::Git {
+        url: url.clone(),
+        tag: Some("v1".into()),
+        subdir: None,
+        language: language("react"),
+    };
+    let options = RegistryLookupOptions {
+        repo_root: fixture._root.0.clone(),
+        selector: Some(format!("git+{url}")),
+        language: Some(language("react")),
+        tag: Some("v1".into()),
+        snapshot: None,
+        offline: true,
+        state_path: Some(home.state_file()),
+    };
+    (cache, source, options)
+}
+
+#[test]
+fn digest_lookup_retains_full_git_reference_after_refresh() {
+    let fixture = GitFixture::new();
+    let (cache, source, options) = git_digest_lookup(&fixture);
+    let first = cache
+        .resolve(&source, &RegistryReadPolicy::default())
+        .unwrap();
+    fixture.publish_second();
+    fixture.move_tag_to_head("v1");
+    let current = cache.refresh(&source).unwrap();
+    let selection = selection_record_path(&cache, &format!("{}|language=react", source.identity()));
+    let before_failure = std::fs::read(&selection).unwrap();
+    std::fs::remove_dir_all(&fixture.remote).unwrap();
+    assert!(cache.refresh(&source).is_err());
+
+    assert_eq!(std::fs::read(&selection).unwrap(), before_failure);
+    let cache = RegistryCache::open(cache.root().to_owned());
+    let old = resolve_lookup_snapshots_by_digest(&options, &first[0].reference.digest).unwrap();
+    assert_eq!(old, first);
+    assert_eq!(cache.resolve(&source, &offline_policy()).unwrap(), current);
+}
+
+#[test]
+fn digest_lookup_uses_latest_reference_for_identical_git_snapshots() {
+    let fixture = GitFixture::new();
+    let (cache, source, options) = git_digest_lookup(&fixture);
+    let first = cache
+        .resolve(&source, &RegistryReadPolicy::default())
+        .unwrap();
+
+    git(
+        &["commit", "--allow-empty", "-qm", "same registry bytes"],
+        &fixture.work,
+    );
+    fixture.move_tag_to_head("v1");
+    let second = cache.refresh(&source).unwrap();
+    assert_eq!(first[0].reference.digest, second[0].reference.digest);
+    assert_ne!(
+        first[0].reference.git_commit,
+        second[0].reference.git_commit
+    );
+    fixture.publish_second();
+    fixture.move_tag_to_head("v1");
+    cache.refresh(&source).unwrap();
+
+    let old = resolve_lookup_snapshots_by_digest(&options, &first[0].reference.digest).unwrap();
+    assert_eq!(old, second);
+}
+
+#[test]
+fn remembered_refresh_repairs_malformed_selection() {
+    use wax_core::registry_memory::{add_remembered_registry, refresh_remembered_registry};
+
+    let fixture = LocalDigestFixture::new();
+    let state = fixture.options.state_path.as_ref().unwrap();
+    fixture.write_registry("Button", "react");
+    add_remembered_registry(state, "acme", "Acme", &fixture.source).unwrap();
+    std::fs::write(fixture.selection_path(), "{").unwrap();
+    fixture.write_registry("NewButton", "react");
+
+    let refreshed = refresh_remembered_registry(state, "acme").unwrap();
+    assert_eq!(refreshed[0].document.components[0].symbol, "NewButton");
+    assert_eq!(
+        fixture
+            .cache
+            .resolve(&fixture.source, &offline_policy())
+            .unwrap(),
+        refreshed
+    );
+}
+
+struct LocalDigestFixture {
+    _root: TempDir,
+    path: PathBuf,
+    cache: RegistryCache,
+    source: RegistrySourceSpec,
+    options: RegistryLookupOptions,
+}
+
+impl LocalDigestFixture {
+    fn new() -> Self {
+        let root = TempDir::new("digest-local");
+        let path = root.0.join("registry.json");
+        let home = WaxHome::new(root.0.join("wax-home"));
+        Self {
+            cache: RegistryCache::open(home.registry_cache_dir()),
+            source: RegistrySourceSpec::LocalFile {
+                path: path.clone(),
+                language: None,
+            },
+            options: RegistryLookupOptions {
+                repo_root: root.0.clone(),
+                selector: Some("./registry.json".into()),
+                language: None,
+                tag: None,
+                snapshot: None,
+                offline: true,
+                state_path: Some(home.state_file()),
+            },
+            _root: root,
+            path,
+        }
+    }
+
+    fn write_registry(&self, symbol: &str, language: &str) {
+        std::fs::write(&self.path, registry_with_language(symbol, language)).unwrap();
+    }
+
+    fn selection_path(&self) -> PathBuf {
+        selection_record_path(
+            &self.cache,
+            &format!("{}|language=", self.source.identity()),
+        )
+    }
+}
+
+fn selection_record_path(cache: &RegistryCache, identity: &str) -> PathBuf {
+    cache
+        .root()
+        .join("sources")
+        .join(format!("{}.json", sha256_hex(identity.as_bytes())))
+}
+
+fn offline_policy() -> RegistryReadPolicy {
+    RegistryReadPolicy {
+        offline: true,
+        expected_snapshot: None,
+    }
+}
+
+#[test]
+fn digest_lookup_retains_removed_language_for_remembered_source() {
+    use wax_core::registry_memory::{add_remembered_registry, refresh_remembered_registry};
+
+    let mut fixture = LocalDigestFixture::new();
+    fixture.options.selector = Some("acme".into());
+    fixture.options.language = Some(language("react"));
+    let state = fixture.options.state_path.as_ref().unwrap();
+    fixture.write_registry("Button", "react");
+    let original = add_remembered_registry(state, "acme", "Acme", &fixture.source).unwrap();
+    fixture.write_registry("NewButton", "swift");
+    refresh_remembered_registry(state, "acme").unwrap();
+
+    let old = resolve_lookup_snapshots_by_digest(&fixture.options, &original[0].reference.digest)
+        .unwrap();
+    assert_eq!(old, original);
+}
+
+#[test]
+fn first_verified_online_digest_is_available_offline() {
+    let mut fixture = LocalDigestFixture::new();
+    fixture.write_registry("Button", "react");
+    let digest = sha256_hex(&std::fs::read(&fixture.path).unwrap());
+    fixture.options.offline = false;
+    let error = resolve_lookup_snapshots_by_digest(&fixture.options, &"0".repeat(64)).unwrap_err();
+    assert_eq!(error.code, RegistryLookupErrorCode::SnapshotMismatch);
+    assert!(!fixture.selection_path().exists());
+
+    let online = resolve_lookup_snapshots_by_digest(&fixture.options, &digest).unwrap();
+    std::fs::remove_file(&fixture.path).unwrap();
+    fixture.options.offline = true;
+    let offline = resolve_lookup_snapshots_by_digest(&fixture.options, &digest).unwrap();
+    assert_eq!(offline, online);
+}
+
+#[test]
+fn digest_lookup_reports_ambiguous_history_separately_from_unknown_digest() {
+    let mut fixture = LocalDigestFixture::new();
+    fixture.options.selector = None;
+    let root = &fixture.options.repo_root;
+    std::fs::create_dir_all(root.join(".wax")).unwrap();
+    std::fs::write(
+        root.join(".wax/wax.config.json"),
+        r#"{
+            "schema_version": 2,
+            "design_systems": {
+                "acme": { "name": "Acme", "registries": {
+                    "react": { "source": "registry.json" },
+                    "swift": { "source": "registry.json" }
+                } }
+            }
+        }"#,
+    )
+    .unwrap();
+    let source = RegistrySourceSpec::PublisherRepository {
+        root: root.clone(),
+        system_id: None,
+        language: None,
+    };
+    std::fs::write(&fixture.path, registry("Button")).unwrap();
+    let original = fixture.cache.refresh(&source).unwrap();
+    assert_eq!(original.len(), 2);
+    std::fs::write(&fixture.path, registry("NewButton")).unwrap();
+    fixture.cache.refresh(&source).unwrap();
+
+    let unknown =
+        resolve_lookup_snapshots_by_digest(&fixture.options, &"0".repeat(64)).unwrap_err();
+    assert_eq!(unknown.code, RegistryLookupErrorCode::SnapshotMismatch);
+    assert!(unknown.message.contains("could not be verified"));
+    let ambiguous =
+        resolve_lookup_snapshots_by_digest(&fixture.options, &original[0].reference.digest)
+            .unwrap_err();
+    assert_eq!(ambiguous.code, RegistryLookupErrorCode::SnapshotMismatch);
+    assert!(
+        ambiguous
+            .message
+            .contains("matches multiple registry identities"),
+        "{ambiguous}"
+    );
+}
+
+#[test]
+fn digest_lookup_loads_legacy_selection_without_history() {
+    let fixture = LocalDigestFixture::new();
+    fixture.write_registry("Button", "react");
+    let selected = fixture
+        .cache
+        .resolve(&fixture.source, &RegistryReadPolicy::default())
+        .unwrap();
+    let legacy = serde_json::json!({ "snapshots": [&selected[0].reference] });
+    std::fs::write(
+        fixture.selection_path(),
+        serde_json::to_vec(&legacy).unwrap(),
+    )
+    .unwrap();
+    std::fs::remove_file(&fixture.path).unwrap();
+
+    let offline =
+        resolve_lookup_snapshots_by_digest(&fixture.options, &selected[0].reference.digest)
+            .unwrap();
+    assert_eq!(offline, selected);
+}
+
+#[test]
+fn digest_lookup_reports_missing_historical_blob_as_unavailable() {
+    let fixture = LocalDigestFixture::new();
+    fixture.write_registry("Button", "react");
+    let original = fixture.cache.refresh(&fixture.source).unwrap();
+    fixture.write_registry("NewButton", "react");
+    fixture.cache.refresh(&fixture.source).unwrap();
+    let digest = &original[0].reference.digest;
+    std::fs::remove_file(RegistryCache::blob_path_for(fixture.cache.root(), digest)).unwrap();
+
+    let error = resolve_lookup_snapshots_by_digest(&fixture.options, digest).unwrap_err();
+    assert_eq!(
+        error.code,
+        RegistryLookupErrorCode::LockedSnapshotUnavailable
+    );
+}
+
+#[test]
+fn digest_lookup_rejects_orphan_blob() {
+    let fixture = LocalDigestFixture::new();
+    fixture.write_registry("NewButton", "react");
+    fixture.cache.refresh(&fixture.source).unwrap();
+    let orphan = registry_with_language("Button", "react");
+    let digest = sha256_hex(&orphan);
+    std::fs::write(
+        RegistryCache::blob_path_for(fixture.cache.root(), &digest),
+        orphan,
+    )
+    .unwrap();
+
+    let error = resolve_lookup_snapshots_by_digest(&fixture.options, &digest).unwrap_err();
+    assert_eq!(error.code, RegistryLookupErrorCode::SnapshotMismatch);
 }
