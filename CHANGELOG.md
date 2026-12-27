@@ -157,6 +157,9 @@
 - Extract props from inline intersections and local intersection aliases.
   Discover literal `cva` and `tv` variants and defaults, with field gaps for
   unresolved intersection members.
+- Discover React props from constant definition objects, including relative
+  imports and spreads within the discovery roots, with field gaps for
+  unresolved entries and spreads.
 - Discover Tailwind v4 theme declarations in CSS under React discovery roots
   as searchable `var(--name)` tokens with resolved values and source evidence.
 - Count registered Tailwind v4 token references in React class attributes and

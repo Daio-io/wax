@@ -61,10 +61,11 @@ Wax chooses the props source in this order:
 
 1. A type annotation on the component's first parameter, when it is:
 
-- a local `interface` **without `extends`**,
+- a local `interface`,
 - a local `type X = { ... }` object literal,
-- an inline object type, or
-- an intersection written inline or in a local type alias.
+- an inline object type,
+- an intersection written inline or in a local type alias, or
+- a definition-object reference such as `Shape<typeof defs>`, directly or through a local type alias.
 2. The second type argument to a proven React `forwardRef<E, P>(...)` call.
 3. A component variable's `React.FC<P>`, `FC<P>`,
    `React.FunctionComponent<P>`, or `FunctionComponent<P>` annotation from a
@@ -80,18 +81,23 @@ Other props shapes yield these facts.
 
 | Props shape | Result |
 |-------------|--------|
-| `interface X extends Y` | Members and descriptions are kept, but `type_kind`/`allowed_values` are cleared and an inherits field gap is recorded. |
-| Intersection (`A & B` or `type X = A & B`) | Wax combines inline objects, local props definitions, and supported `VariantProps` members in source order. A later member replaces duplicate props in their original position. Each unresolved member gets a field gap. |
+| `interface X extends Y` | Wax adds resolved definition-object props and keeps the interface's own declarations for overlapping names. When an inherited base requires type resolution, Wax records an inherits gap and clears `type_kind`/`allowed_values` from the interface's own members. |
+| Intersection (`A & B` or `type X = A & B`) | Wax combines inline objects, local props definitions, definition objects, and supported `VariantProps` members in source order. A later member replaces duplicate props in their original position. Each unresolved member gets a field gap. |
+| `X<typeof defs>` | Wax reads constant objects with string-literal `type` fields on their entries, regardless of the helper type's name. Relative imports within the discovery roots can supply definitions, spreads, and enum value arrays. Unresolved entries and spreads produce gaps. Comments on definition entries do not supply prop descriptions. |
 | Imported props type | One opaque parameter with no member facts. |
 | No supported props type annotation | No parameters, and a field gap is recorded. This applies only when none of the parameter, `forwardRef` generic, or component annotation sources above provides a supported props shape. |
 
 Per-prop facts:
 
 - `required` is false for `?` members and variants from `cva` or `tv`.
+  A definition entry with `required: true` marks the prop required unless the
+  component supplies a destructuring default.
 - `default` comes from **destructuring defaults** (`variant = 'primary'`).
   `defaultProps` and `@default` tags are not read.
   For `cva` and `tv` variants, Wax uses the literal in `defaultVariants`
   when the prop has no destructuring default.
+  Definition entries supply their literal `default` when the prop has no
+  destructuring default.
 - `type_kind`:
   - `string`, `number`, `boolean`: the matching keyword types
   - `function`: function types
