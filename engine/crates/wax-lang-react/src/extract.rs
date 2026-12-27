@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use swc_common::{Span, Spanned};
 use swc_ecma_ast::{
     AssignTarget, BlockStmt, BlockStmtOrExpr, Callee, Class, ClassMember, Decl, DefaultDecl,
-    ExportSpecifier, Expr, ForHead, Function, Id, ImportSpecifier, JSXAttrOrSpread, JSXAttrValue,
-    JSXElement, JSXElementChild, JSXElementName, JSXExpr, JSXFragment, JSXMemberExpr, JSXObject,
-    Key, MemberProp, ModuleDecl, ModuleItem, Pat, Prop, PropName, PropOrSpread, SimpleAssignTarget,
+    ExportSpecifier, Expr, ForHead, Function, Id, JSXAttrOrSpread, JSXAttrValue, JSXElement,
+    JSXElementChild, JSXElementName, JSXExpr, JSXFragment, JSXMemberExpr, JSXObject, Key,
+    MemberProp, ModuleDecl, ModuleItem, Pat, Prop, PropName, PropOrSpread, SimpleAssignTarget,
     Stmt, VarDecl, VarDeclOrExpr, VarDeclarator,
 };
 use wax_contract::{
@@ -30,6 +30,7 @@ use crate::discover::{
 };
 use crate::module_graph::{
     ImportedSymbol, ReactModuleGraph, ResolvedSymbol, configured_package_for_specifier,
+    default_import_local,
 };
 use crate::registry::ReactRegistryIndex;
 use crate::style_extract::collect_hardcoded_style_sites;
@@ -273,7 +274,7 @@ pub fn collect_usage_sites(
             matches!(item, ModuleItem::ModuleDecl(ModuleDecl::Import(import))
                 if !import.type_only && import.src.value.as_str().is_some_and(|source|
                     registry.default_imports.contains_key(source))
-                && import.specifiers.iter().any(|specifier| matches!(specifier, ImportSpecifier::Default(_))))
+                && import.specifiers.iter().any(|specifier| default_import_local(specifier).is_some()))
         });
         let resolved_module = has_listed_default_import.then(|| {
             let mut module = parsed.module.clone();
@@ -293,10 +294,8 @@ pub fn collect_usage_sites(
                 _ => None,
             })
             .flat_map(|import| &import.specifiers)
-            .filter_map(|specifier| match specifier {
-                ImportSpecifier::Default(default) => Some(default.local.to_id()),
-                _ => None,
-            })
+            .filter_map(default_import_local)
+            .map(|local| local.to_id())
             .collect();
         let mut candidates = Vec::new();
         for item in &resolved_module.as_ref().unwrap_or(&parsed.module).body {
@@ -1360,7 +1359,8 @@ fn classify_jsx_usage(
                     import
                         .zip(resolved.as_ref())
                         .is_some_and(|(import, resolved)| {
-                            module_graph.subpath_exports_import(config, import, resolved, subpath)
+                            module_graph
+                                .subpath_exports_import(config, import, resolved, name, subpath)
                         })
                 })
         }
