@@ -26,6 +26,11 @@ pub enum MissingDeclarationOutcome {
 
 /// Decides what to report after the pack has exhausted its declaration lookup.
 ///
+/// Damage anywhere in the scanned sources makes a missing declaration inconclusive
+/// evidence of removal, so prior details are preserved. If the prior evidence path
+/// is damaged, only the extraction status changes to stale. If there are no prior
+/// details, the declaration is reported as unavailable even when sources are damaged.
+///
 /// `has_damage` indicates whether any source was damaged. `is_damaged_path` checks
 /// the prior evidence path against the pack's damaged sources, if a path exists.
 #[must_use]
