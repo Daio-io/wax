@@ -2775,22 +2775,24 @@ export { DialogRoot as Root };
 
 #[test]
 fn discover_registry_details_falls_back_to_unique_direct_exports() -> io::Result<()> {
-    let result = details_for_files(
-        &["src"],
-        &[
-            ("src/index.ts", "export {};"),
-            (
-                "src/one.tsx",
-                r#"
+    let files = [
+        ("src/index.ts", "export {};"),
+        (
+            "src/one.tsx",
+            r#"
                 export function Curated() { return <p />; }
                 export function Duplicate() { return <p />; }
             "#,
-            ),
-            (
-                "src/two.tsx",
-                "export function Duplicate() { return <aside />; }",
-            ),
-        ],
+        ),
+        (
+            "src/two.tsx",
+            "export function Duplicate() { return <aside />; }",
+        ),
+    ];
+    assert!(discover_files(&["src"], &files)?.symbols().is_empty());
+    let result = details_for_files(
+        &["src"],
+        &files,
         serde_json::json!([
             {"id":"curated","symbol":"Curated"},
             {"id":"duplicate","symbol":"Duplicate"}
@@ -3626,23 +3628,25 @@ export declare const DeclarationOnly: Renderer;
 
 #[test]
 fn rich_discovery_reads_public_props_from_a_sibling_declaration() -> io::Result<()> {
-    let result = details_for_files(
-        &["src"],
-        &[
-            (
-                "src/index.js",
-                "export { default as Panel } from './widget.js';",
-            ),
-            ("src/widget.js", "export default make({ setting: true });"),
-            (
-                "src/widget.d.ts",
-                r#"import type { FC } from 'react';
+    let files = [
+        (
+            "src/index.js",
+            "export { default as Panel } from './widget.js';",
+        ),
+        ("src/widget.js", "export default make({ setting: true });"),
+        (
+            "src/widget.d.ts",
+            r#"import type { FC } from 'react';
 /** Displays an alert. */
 declare const Widget: FC<{ message: string }>;
 export default Widget;
 "#,
-            ),
-        ],
+        ),
+    ];
+    assert_eq!(discover_files(&["src"], &files)?.symbols(), ["Panel"]);
+    let result = details_for_files(
+        &["src"],
+        &files,
         serde_json::json!([{"id": "panel", "symbol": "Panel"}]),
     )?;
     let details = result.document.components[0].details.as_ref().unwrap();
@@ -3657,29 +3661,34 @@ export default Widget;
 }
 
 #[test]
-fn rich_discovery_keeps_proven_runtime_props_when_declaration_props_are_opaque() -> io::Result<()> {
-    let result = details_for_files(
-        &["src"],
-        &[
-            ("src/index.ts", "export { Panel } from './panel';"),
-            (
-                "src/panel.tsx",
-                "export const Panel = ({ label }: { label: string }) => <div>{label}</div>;",
-            ),
-            (
-                "src/panel.d.ts",
-                "import type { OverridableComponent } from '@mui/types'; export declare const Panel: OverridableComponent<PanelTypeMap>;",
-            ),
-        ],
-        serde_json::json!([{"id": "panel", "symbol": "Panel"}]),
-    )?;
-    let details = result.document.components[0].details.as_ref().unwrap();
-    let signature = details.signature.as_ref().unwrap();
-    assert_eq!(signature.parameters[0].name, "label");
-    assert_eq!(
-        details.source_evidence.as_ref().unwrap().path,
-        "src/panel.tsx"
-    );
+fn rich_discovery_keeps_runtime_props_with_unsupported_or_missing_type_evidence() -> io::Result<()>
+{
+    let files = [
+        ("src/index.ts", "export { Panel } from './panel';"),
+        (
+            "src/panel.tsx",
+            "export const Panel = ({ label }: { label: string }) => <div>{label}</div>;",
+        ),
+        (
+            "src/panel.d.ts",
+            "import type { OverridableComponent } from '@mui/types'; export declare const Panel: OverridableComponent<PanelTypeMap>;",
+        ),
+    ];
+    for sources in [files.as_slice(), &files[..2]] {
+        assert_eq!(discover_files(&["src"], sources)?.symbols(), ["Panel"]);
+        let result = details_for_files(
+            &["src"],
+            sources,
+            serde_json::json!([{"id": "panel", "symbol": "Panel"}]),
+        )?;
+        let details = result.document.components[0].details.as_ref().unwrap();
+        let signature = details.signature.as_ref().unwrap();
+        assert_eq!(signature.parameters[0].name, "label");
+        assert_eq!(
+            details.source_evidence.as_ref().unwrap().path,
+            "src/panel.tsx"
+        );
+    }
     Ok(())
 }
 
@@ -3710,6 +3719,21 @@ fn discovers_manifest_mapped_types_only_for_matching_runtime_exports() -> io::Re
     ];
     assert_eq!(discover_files(&["pkg"], &files)?.symbols(), ["Grid"]);
     assert!(discover_files(&["pkg/src"], &files)?.symbols().is_empty());
+    let seed = serde_json::json!([{"id":"grid","symbol":"Grid","package":"pkg"}]);
+    let result = details_for_files(&["pkg"], &files, seed.clone())?;
+    let details = result.document.components[0].details.as_ref().unwrap();
+    assert_eq!(
+        details.source_evidence.as_ref().unwrap().path,
+        "pkg/types/widget.d.ts"
+    );
+    assert_eq!(
+        details.signature.as_ref().unwrap().parameters[0].name,
+        "label"
+    );
+
+    let result = details_for_files(&["pkg/src"], &files, seed)?;
+    let details = result.document.components[0].details.as_ref().unwrap();
+    assert_eq!(details.status, RegistryExtractionStatus::Unavailable);
     Ok(())
 }
 
@@ -5113,39 +5137,110 @@ fn rejects_conflicting_compound_writes_along_a_reexport_chain() -> io::Result<()
 }
 
 #[test]
-fn enriches_renamed_compound_members_from_their_own_declaration() -> io::Result<()> {
+fn enriches_compound_members_with_the_initializer_for_their_public_binding() -> io::Result<()> {
+    let files = [
+        (
+            "package.json",
+            r#"{"name":"@acme/ui","exports":{".":"./src/index.ts","./alternate":"./src/alternate.ts"}}"#,
+        ),
+        (
+            "src/index.ts",
+            "export { Primary as Input } from './inputs';",
+        ),
+        (
+            "src/alternate.ts",
+            "export { Alternate as Input } from './inputs';",
+        ),
+        (
+            "src/inputs.tsx",
+            r#"const Primary = () => <input />;
+Primary.Search = ({ term }: { term: string }) => <input value={term} />;
+const Alternate = () => <input />;
+Alternate.Search = ({ query }: { query: string }) => <input value={query} />;
+Alternate.Filter = ({ label }: { label: string }) => <input value={label} />;
+export { Primary, Alternate };
+"#,
+        ),
+    ];
+    assert_eq!(
+        discover_files(&["src"], &files)?.symbols(),
+        ["Input", "Input.Search"]
+    );
     let result = details_for_files(
         &["src"],
-        &[
-            ("package.json", r#"{"name":"@acme/ui"}"#),
+        &files,
+        serde_json::json!([
+            {"id":"primary.search","symbol":"Input.Search","package":"@acme/ui"},
+            {"id":"alternate.search","symbol":"Input.Search","package":"@acme/ui/alternate"},
+            {"id":"alternate.filter","symbol":"Input.Filter","package":"@acme/ui/alternate"}
+        ]),
+    )?;
+    let observed: Vec<_> = result
+        .document
+        .components
+        .iter()
+        .map(|component| {
+            let details = component.details.as_ref().unwrap();
+            let evidence = details.source_evidence.as_ref().unwrap();
+            let parameter = &details.signature.as_ref().unwrap().parameters[0];
             (
-                "src/index.ts",
-                "export { Compound as Input } from './compound';",
-            ),
-            (
-                "src/compound.tsx",
-                r#"
+                component.id.as_str(),
+                evidence.path.as_str(),
+                evidence.start_line,
+                parameter.name.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        observed,
+        [
+            ("primary.search", "src/inputs.tsx", Some(2), "term"),
+            ("alternate.search", "src/inputs.tsx", Some(4), "query"),
+            ("alternate.filter", "src/inputs.tsx", Some(5), "label"),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn enriches_renamed_compound_members_from_their_own_declaration() -> io::Result<()> {
+    let files = [
+        ("package.json", r#"{"name":"@acme/ui"}"#),
+        (
+            "src/index.ts",
+            "export { Compound as Input } from './compound';",
+        ),
+        (
+            "src/compound.tsx",
+            r#"
 import { Search as SearchImpl } from './search';
 import { InternalInput } from './input';
 type CompoundShape = typeof InternalInput & { Search: typeof SearchImpl };
 export const Compound = InternalInput as CompoundShape;
 Compound.Search = SearchImpl;
 "#,
-            ),
-            (
-                "src/input.tsx",
-                "export const InternalInput = () => <input />;",
-            ),
-            (
-                "src/search.tsx",
-                r#"
+        ),
+        (
+            "src/input.tsx",
+            "export const InternalInput = () => <input />;",
+        ),
+        (
+            "src/search.tsx",
+            r#"
 /** Searches the catalog. */
 export function Search(props: { term: string }) {
     return <input value={props.term} />;
 }
 "#,
-            ),
-        ],
+        ),
+    ];
+    assert_eq!(
+        discover_files(&["src"], &files)?.symbols(),
+        ["Input", "Input.Search"]
+    );
+    let result = details_for_files(
+        &["src"],
+        &files,
         serde_json::json!([{
             "id": "catalog.search",
             "symbol": "Input.Search",
@@ -5173,6 +5268,10 @@ export function Search(props: { term: string }) {
             Some(3),
             Some("Searches the catalog.")
         )
+    );
+    assert_eq!(
+        details.signature.as_ref().unwrap().parameters[0].name,
+        "term"
     );
     Ok(())
 }
@@ -5364,6 +5463,9 @@ export default Table;
 #[test]
 fn rediscovery_matches_components_at_their_exported_package_subpaths() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/package-subpaths");
+    let listing = discover_registry_symbols(&root, &[root.join("design-system/src")]).unwrap();
+    assert_eq!(listing.symbols(), ["Badge", "Button", "Panel"]);
+
     let mut registry: RegistryDocument = serde_json::from_str(
         &fs::read_to_string(root.join("design-system/registry.json")).unwrap(),
     )
