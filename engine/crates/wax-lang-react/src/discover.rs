@@ -24,7 +24,7 @@ use crate::component_detect::{
 use crate::component_scope::peel_expr;
 use crate::extract::is_path_like_import;
 use crate::files::is_declaration_file;
-use crate::public_exports::{PackageManifest, package_for_file, public_bindings};
+use crate::public_exports::{DiscoverySources, PackageManifest, package_for_file, public_bindings};
 use crate::swc_parse::{ParsedReactModule, ReactParseOutcome, parse_react_source_file};
 
 pub(crate) const DAMAGED_PACKAGE_MANIFEST: &str = "discover_package_manifest_damaged";
@@ -121,16 +121,9 @@ pub fn discover_registry_symbols(
     let (parsed_files, damaged_paths, _) =
         collect_and_parse_react_sources(parse_root, roots, true, &mut diagnostics)?;
 
+    let sources = DiscoverySources::new(&parsed_files, &damaged_paths);
     let mut components = BTreeMap::<String, Option<String>>::new();
-    for binding in public_bindings(
-        parse_root,
-        roots,
-        &parsed_files,
-        &damaged_paths,
-        &mut diagnostics,
-    )
-    .bindings
-    {
+    for binding in public_bindings(parse_root, roots, &sources, &mut diagnostics).bindings {
         if let Some(symbol) = binding.component_symbol {
             insert_discovered_symbol(
                 &mut components,

@@ -1,6 +1,6 @@
 //! Source-backed React registry enrichment.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
@@ -12,9 +12,9 @@ use swc_ecma_ast::{
     TsTypeQueryExpr, TsUnionOrIntersectionType,
 };
 use wax_contract::{
-    RegistryAttachment, RegistryBestPractice, RegistryDeprecation, RegistryDetails,
-    RegistryDocument, RegistryExtractionStatus, RegistryFieldGap, RegistryParameter,
-    RegistryParameterTypeKind, RegistrySignature, RegistrySourceEvidence,
+    RegistryAttachment, RegistryBestPractice, RegistryComponent, RegistryDeprecation,
+    RegistryDetails, RegistryDocument, RegistryExtractionStatus, RegistryFieldGap,
+    RegistryParameter, RegistryParameterTypeKind, RegistrySignature, RegistrySourceEvidence,
 };
 use wax_lang_api::{
     DiscoverRegistryRequest, DiscoverRegistryResult,
@@ -31,7 +31,7 @@ use crate::files::is_declaration_file;
 use crate::module_graph::{normalize_relative_path, resolve_path_candidates};
 use crate::palette_discovery::{apply_token_evidence, discover_palette_tokens};
 use crate::public_exports::{
-    DiscoverySources, PublicExports, public_bindings, relative_module_path,
+    DiscoverySources, FileRequirements, PublicExports, public_bindings, relative_module_path,
 };
 use crate::swc_parse::ParsedReactModule;
 use crate::tailwind_theme::discover_theme_tokens;
@@ -74,6 +74,7 @@ impl ComponentDeclaration {
 struct SourceDeclarations<'a> {
     package: Option<&'a str>,
     by_name: BTreeMap<String, ComponentDeclaration>,
+    by_initializer: BTreeMap<(Span, Option<Span>), ComponentDeclaration>,
 }
 
 #[derive(Debug, Default)]
@@ -114,16 +115,17 @@ pub fn discover_registry_details(
     let mut diagnostics = Vec::new();
     let (parsed_files, damaged_paths, damaged_manifests) =
         collect_and_parse_react_sources(repo_root, &absolute_roots, true, &mut diagnostics)?;
+    let sources = DiscoverySources::new(&parsed_files, &damaged_paths);
     let relative_roots: Vec<_> = absolute_roots
         .iter()
         .filter_map(|root| normalize_relative_path(root.strip_prefix(repo_root).ok()?))
         .collect();
     let damaged_modules: BTreeSet<_> = damaged_paths.keys().map(PathBuf::from).collect();
-    let known_files = parsed_files
+    let known_files = sources
+        .known_files()
         .iter()
-        .map(|file| file.parsed.file.clone())
-        .chain(damaged_modules.iter().cloned())
         .filter(|path| relative_roots.iter().any(|root| path.starts_with(root)))
+        .cloned()
         .collect();
     let mut enums_by_file: BTreeMap<_, _> = parsed_files
         .iter()
@@ -135,42 +137,14 @@ pub fn discover_registry_details(
         })
         .collect();
     let exported_enums = collect_exported_enum_values(&parsed_files, &enums_by_file, &known_files);
-    let exports = public_bindings(
-        repo_root,
-        &absolute_roots,
-        &parsed_files,
-        &damaged_paths,
-        &mut diagnostics,
-    );
-    let mut wanted = BTreeMap::<_, BTreeSet<_>>::new();
-    let mut initializers = BTreeMap::<_, BTreeMap<_, _>>::new();
-    for binding in exports
-        .bindings
-        .iter()
-        .chain(exports.subpath_bindings.values().flatten())
-        .filter(|binding| binding.component_symbol.is_some())
-    {
-        wanted
-            .entry(binding.declaration_path)
-            .or_default()
-            .insert(binding.declaration_name.as_str());
-        if let Some(expr) = binding.initializer {
-            initializers
-                .entry(binding.declaration_path)
-                .or_default()
-                .insert(binding.declaration_name.as_str(), expr);
-        }
-        if let Some((path, name)) = &binding.type_declaration {
-            wanted.entry(path).or_default().insert(name.as_str());
-        }
-    }
-    let sources = DiscoverySources::new(&parsed_files, &damaged_paths);
+    let exports = public_bindings(repo_root, &absolute_roots, &sources, &mut diagnostics);
+    let requirements = exports.declaration_requirements();
     let definitions = DefinitionObjects::new(&parsed_files, &known_files);
     let declarations = parsed_files
         .iter()
         .filter(|file| {
             !is_declaration_file(&file.parsed.file)
-                || wanted.contains_key(file.parsed.file.as_path())
+                || requirements.contains_key(file.parsed.file.as_path())
         })
         .map(|file| {
             let path = file.parsed.file.as_path();
@@ -185,24 +159,25 @@ pub fn discover_registry_details(
             );
             (
                 path,
-                SourceDeclarations {
-                    package: file.package.as_ref().map(|package| package.name.as_str()),
-                    by_name: component_declarations(
-                        &file.parsed,
-                        wanted.get(path),
-                        initializers.get(path),
-                        &imports,
-                        &enum_values,
-                        &sources.callees(file),
-                        &definitions,
-                    ),
-                },
+                component_declarations(
+                    file,
+                    requirements.get(path),
+                    &imports,
+                    &enum_values,
+                    &sources.callees(file),
+                    &definitions,
+                ),
             )
         })
         .collect();
 
     let mut document = request.registry.clone();
-    enrich_components(&mut document, &exports, &declarations, &damaged_paths);
+    enrich_components(
+        &mut document,
+        &exports,
+        &DeclarationLookup(declarations),
+        &damaged_paths,
+    );
     enrich_default_imports(
         &mut document,
         &request.registry,
@@ -256,15 +231,15 @@ impl<'a> From<ComponentType<'a>> for ComponentImpl<'a> {
     }
 }
 
-fn component_declarations(
-    parsed: &ParsedReactModule,
-    public_names: Option<&BTreeSet<&str>>,
-    initializers: Option<&BTreeMap<&str, (&Expr, Option<ComponentType<'_>>)>>,
+fn component_declarations<'a>(
+    file: &'a ParsedReactSourceFile,
+    requirements: Option<&FileRequirements<'_>>,
     imports: &ImportPackages,
     enum_values: &EnumValues,
     wrapper_callees: &ReactWrapperCallees<'_>,
     definitions: &DefinitionObjects<'_>,
-) -> BTreeMap<String, ComponentDeclaration> {
+) -> SourceDeclarations<'a> {
+    let parsed = &file.parsed;
     let sources = PropsSources {
         variants: collect_variant_definitions(parsed),
         definitions,
@@ -273,25 +248,28 @@ fn component_declarations(
     let ambient = is_declaration_file(&parsed.file);
     let locals = local_component_impls(parsed, wrapper_callees);
     let named_exports = local_named_value_exports(&parsed.module.body);
-    let mut declarations = BTreeMap::new();
-    let mut record = |name: String, fallback_symbol, span, implementation: ComponentImpl<'_>| {
-        declarations.insert(
+    let details_for = |span, implementation| {
+        component_details(
+            parsed,
+            span,
+            implementation,
+            &props,
+            imports,
+            enum_values,
+            &sources,
+        )
+    };
+    let mut by_name = BTreeMap::new();
+    let mut record = |name: String, fallback_symbol, span, implementation| {
+        by_name.insert(
             name,
             ComponentDeclaration {
                 fallback_symbol,
-                details: component_details(
-                    parsed,
-                    span,
-                    implementation,
-                    &props,
-                    imports,
-                    enum_values,
-                    &sources,
-                ),
+                details: details_for(span, implementation),
             },
         );
     };
-    let is_public = |name: &str| public_names.is_some_and(|names| names.contains(name));
+    let is_public = |name: &str| requirements.is_some_and(|names| names.contains_key(name));
 
     for item in &parsed.module.body {
         let declaration = match item {
@@ -479,14 +457,31 @@ fn component_declarations(
             _ => {}
         }
     }
-    for (&name, &(expr, annotation)) in initializers.into_iter().flatten() {
-        if let Some(implementation) = annotation.map(ComponentImpl::from).or_else(|| {
-            component_impl_from_expr(peel_expr(expr), expr.span(), &locals, wrapper_callees)
-        }) {
-            record(name.to_owned(), None, expr.span(), implementation);
+    let mut by_initializer = BTreeMap::new();
+    for initializer in requirements
+        .into_iter()
+        .flat_map(|names| names.values())
+        .flatten()
+    {
+        if let Entry::Vacant(entry) = by_initializer.entry(initializer.key()) {
+            let expr = initializer.expr;
+            if let Some(implementation) =
+                initializer.annotation.map(ComponentImpl::from).or_else(|| {
+                    component_impl_from_expr(peel_expr(expr), expr.span(), &locals, wrapper_callees)
+                })
+            {
+                entry.insert(ComponentDeclaration {
+                    fallback_symbol: None,
+                    details: details_for(expr.span(), implementation),
+                });
+            }
         }
     }
-    declarations
+    SourceDeclarations {
+        package: file.package.as_ref().map(|package| package.name.as_str()),
+        by_name,
+        by_initializer,
+    }
 }
 
 fn local_named_value_exports(items: &[ModuleItem]) -> BTreeSet<&str> {
@@ -1790,13 +1785,14 @@ fn non_empty(value: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
-fn enrich_components(
-    document: &mut RegistryDocument,
-    exports: &PublicExports<'_>,
-    declarations: &BTreeMap<&Path, SourceDeclarations<'_>>,
-    damaged_paths: &DamagedReactSources,
-) {
-    for component in &mut document.components {
+struct DeclarationLookup<'a>(BTreeMap<&'a Path, SourceDeclarations<'a>>);
+
+impl DeclarationLookup<'_> {
+    fn for_component(
+        &self,
+        component: &RegistryComponent,
+        exports: &PublicExports<'_>,
+    ) -> Option<&ComponentDeclaration> {
         let matches_symbol = |symbol: &str| {
             component.symbol == symbol || component.aliases.iter().any(|alias| alias == symbol)
         };
@@ -1825,21 +1821,25 @@ fn enrich_components(
                     .is_some_and(matches_symbol)
             })
             .find_map(|binding| {
-                let runtime = declarations
-                    .get(binding.declaration_path)
-                    .and_then(|file| file.by_name.get(&binding.declaration_name));
+                let runtime = self.0.get(binding.declaration_path).and_then(|file| {
+                    binding
+                        .initializer
+                        .and_then(|initializer| file.by_initializer.get(&initializer.key()))
+                        .or_else(|| file.by_name.get(&binding.declaration_name))
+                });
                 let typed = binding
                     .type_declaration
                     .as_ref()
-                    .and_then(|(path, name)| declarations.get(path)?.by_name.get(name));
+                    .and_then(|(path, name)| self.0.get(*path)?.by_name.get(name));
                 typed
                     .filter(|declaration| declaration.has_supported_props())
                     .or(runtime.filter(|declaration| declaration.has_supported_props()))
                     .or(typed)
                     .or(runtime)
             });
-        let declaration = public.or_else(|| {
-            let mut candidates = declarations
+        public.or_else(|| {
+            let mut candidates = self
+                .0
                 .values()
                 .filter(|file| matches_package(file.package))
                 .flat_map(|file| file.by_name.values())
@@ -1851,8 +1851,18 @@ fn enrich_components(
                 });
             let candidate = candidates.next()?;
             candidates.next().is_none().then_some(candidate)
-        });
-        if let Some(declaration) = declaration {
+        })
+    }
+}
+
+fn enrich_components(
+    document: &mut RegistryDocument,
+    exports: &PublicExports<'_>,
+    declarations: &DeclarationLookup<'_>,
+    damaged_paths: &DamagedReactSources,
+) {
+    for component in &mut document.components {
+        if let Some(declaration) = declarations.for_component(component, exports) {
             component.details = Some(declaration.details.clone());
             continue;
         }

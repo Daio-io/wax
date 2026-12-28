@@ -243,8 +243,26 @@ pub(crate) struct PublicBinding<'a> {
     pub declaration_path: &'a Path,
     pub declaration_name: String,
     pub type_declaration: Option<(&'a Path, String)>,
-    pub initializer: Option<(&'a Expr, Option<ComponentType<'a>>)>,
+    pub initializer: Option<BindingInitializer<'a>>,
 }
+
+#[derive(Clone, Copy)]
+pub(crate) struct BindingInitializer<'a> {
+    pub expr: &'a Expr,
+    pub annotation: Option<ComponentType<'a>>,
+}
+
+impl BindingInitializer<'_> {
+    // Inline members can share a public name in one file across entry points.
+    pub fn key(self) -> (Span, Option<Span>) {
+        (
+            self.expr.span(),
+            self.annotation.map(|annotation| annotation.span),
+        )
+    }
+}
+
+pub(crate) type FileRequirements<'a> = BTreeMap<&'a str, Vec<BindingInitializer<'a>>>;
 
 enum Target {
     Local(String),
@@ -523,6 +541,27 @@ pub(crate) struct DefaultSubpathOwner<'a> {
 }
 
 impl PublicExports<'_> {
+    pub fn declaration_requirements(&self) -> BTreeMap<&Path, FileRequirements<'_>> {
+        let mut files = BTreeMap::<_, FileRequirements<'_>>::new();
+        for binding in self
+            .bindings
+            .iter()
+            .chain(self.subpath_bindings.values().flatten())
+            .filter(|binding| binding.component_symbol.is_some())
+        {
+            files
+                .entry(binding.declaration_path)
+                .or_default()
+                .entry(binding.declaration_name.as_str())
+                .or_default()
+                .extend(binding.initializer);
+            if let Some((path, name)) = &binding.type_declaration {
+                files.entry(*path).or_default().entry(name).or_default();
+            }
+        }
+        files
+    }
+
     pub fn is_damaged(&self, package: Option<&str>, key: &str) -> bool {
         self.damaged_prefixes.iter().any(|(publisher, prefix)| {
             (package.is_none() || package == *publisher) && key.starts_with(prefix)
@@ -531,13 +570,20 @@ impl PublicExports<'_> {
 }
 
 pub(crate) struct DiscoverySources<'a> {
+    files: &'a [ParsedReactSourceFile],
+    damaged: &'a DamagedReactSources,
     by_path: BTreeMap<&'a Path, &'a ParsedReactSourceFile>,
     known_files: BTreeSet<PathBuf>,
 }
 
 impl<'a> DiscoverySources<'a> {
-    pub(crate) fn new(files: &'a [ParsedReactSourceFile], damaged: &DamagedReactSources) -> Self {
+    pub(crate) fn new(
+        files: &'a [ParsedReactSourceFile],
+        damaged: &'a DamagedReactSources,
+    ) -> Self {
         Self {
+            files,
+            damaged,
             by_path: files
                 .iter()
                 .map(|file| (file.parsed.file.as_path(), file))
@@ -548,6 +594,10 @@ impl<'a> DiscoverySources<'a> {
                 .chain(damaged.keys().map(PathBuf::from))
                 .collect(),
         }
+    }
+
+    pub(crate) fn known_files(&self) -> &BTreeSet<PathBuf> {
+        &self.known_files
     }
 
     pub(crate) fn callees(&self, file: &'a ParsedReactSourceFile) -> ReactWrapperCallees<'a> {
@@ -614,11 +664,10 @@ fn exported_component_interface(file: &ParsedReactSourceFile, name: &str) -> boo
 pub(crate) fn public_bindings<'a>(
     repo_root: &Path,
     roots: &[PathBuf],
-    files: &'a [ParsedReactSourceFile],
-    damaged_paths: &'a DamagedReactSources,
+    sources: &DiscoverySources<'a>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> PublicExports<'a> {
-    let sources = DiscoverySources::new(files, damaged_paths);
+    let files = sources.files;
     let (declaration_files, runtime_files): (BTreeSet<_>, BTreeSet<_>) = sources
         .known_files
         .iter()
@@ -630,7 +679,7 @@ pub(crate) fn public_bindings<'a>(
         .map(|file| {
             (
                 file.parsed.file.as_path(),
-                ModuleExports::new(file, &declaration_files, &sources),
+                ModuleExports::new(file, &declaration_files, sources),
             )
         })
         .collect();
@@ -640,12 +689,12 @@ pub(crate) fn public_bindings<'a>(
         .map(|file| {
             (
                 file.parsed.file.as_path(),
-                ModuleExports::new(file, &runtime_files, &sources),
+                ModuleExports::new(file, &runtime_files, sources),
             )
         })
         .collect();
 
-    let entries = entry_modules(repo_root, roots, files, damaged_paths);
+    let entries = entry_modules(repo_root, roots, files, sources.damaged);
     let mut traversal = ExportTraversal::new(&modules);
     for (&path, &(package, authoritative)) in &entries {
         if modules.contains_key(path) {
@@ -699,7 +748,7 @@ pub(crate) fn public_bindings<'a>(
     let bindings = traversal.expand_component_members(&type_declarations);
     let (subpath_bindings, default_subpaths) = public_subpaths(
         &entries,
-        &sources,
+        sources,
         &runtime_files,
         &modules,
         &bindings,
@@ -1180,7 +1229,10 @@ impl<'graph, 'files> ExportTraversal<'graph, 'files> {
                             Origin::Namespace(_) => false,
                         });
                 if let Some(callback) = factory {
-                    binding.initializer = Some((callback, None));
+                    binding.initializer = Some(BindingInitializer {
+                        expr: callback,
+                        annotation: None,
+                    });
                 } else if !proven_alias {
                     binding.component_symbol = None;
                 }
@@ -1229,7 +1281,15 @@ impl<'graph, 'files> ExportTraversal<'graph, 'files> {
                                 if let Some(callback) =
                                     self.compound_factory_callback(module, name) =>
                             {
-                                (module, name.to_owned(), None, Some((callback, None)))
+                                (
+                                    module,
+                                    name.to_owned(),
+                                    None,
+                                    Some(BindingInitializer {
+                                        expr: callback,
+                                        annotation: None,
+                                    }),
+                                )
                             }
                             _ if let MemberValue::Expression(expr) = value => {
                                 let public_type = record
@@ -1249,7 +1309,15 @@ impl<'graph, 'files> ExportTraversal<'graph, 'files> {
                                 {
                                     continue;
                                 }
-                                (path, symbol.clone(), None, Some((expr, public_type)))
+                                (
+                                    path,
+                                    symbol.clone(),
+                                    None,
+                                    Some(BindingInitializer {
+                                        expr,
+                                        annotation: public_type,
+                                    }),
+                                )
                             }
                             _ => continue,
                         };
