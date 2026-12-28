@@ -1306,6 +1306,50 @@ fn discover_registry_details_preserves_facts_when_syntax_is_damaged() -> io::Res
 }
 
 #[test]
+fn discover_registry_details_publishes_recovered_matches_only_without_prior_facts() -> io::Result<()>
+{
+    let repo = tempfile::tempdir()?;
+    fs::write(
+        repo.path().join("Partial.swift"),
+        r#"func broken() { let value = ; }
+
+/// Recovered documentation.
+public struct Recovered: View {
+    public init() {}
+    public var body: some View { EmptyView() }
+}
+"#,
+    )?;
+    let mut request = DiscoverRegistryRequest {
+        api_version: WIRE_API_VERSION,
+        language_id: "swift".try_into().unwrap(),
+        repo_root: repo.path().to_string_lossy().into_owned(),
+        roots: vec![".".to_owned()],
+        registry: serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "components": [{"id": "recovered", "symbol": "Recovered"}]
+        }))
+        .unwrap(),
+    };
+
+    let first = discover_registry_details(&request).unwrap();
+    assert_eq!(first.diagnostics[0].code, "parse_failed");
+    let recovered = first.document.components[0].details.as_ref().unwrap();
+    assert_eq!(
+        recovered.documentation.as_deref(),
+        Some("Recovered documentation.")
+    );
+    let mut prior = recovered.clone();
+    prior.documentation = Some("Prior documentation.".to_owned());
+    request.registry.components[0].details = Some(prior.clone());
+
+    let rediscovered = discover_registry_details(&request).unwrap();
+    prior.status = wax_contract::RegistryExtractionStatus::Stale;
+    assert_eq!(rediscovered.document.components[0].details, Some(prior));
+    Ok(())
+}
+
+#[test]
 fn discover_registry_details_is_idempotent_on_clean_reruns() {
     let registry: RegistryDocument = serde_json::from_value(serde_json::json!({
         "schema_version": 1,

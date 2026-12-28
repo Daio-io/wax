@@ -9,7 +9,10 @@ use wax_contract::{
     RegistryDocument, RegistryExtractionStatus, RegistryFieldGap, RegistryParameter,
     RegistryParameterTypeKind, RegistrySignature, RegistrySourceEvidence, RegistrySourceKind,
 };
-use wax_lang_api::{DiscoverRegistryRequest, DiscoverRegistryResult};
+use wax_lang_api::{
+    DiscoverRegistryRequest, DiscoverRegistryResult,
+    discover::{MissingDeclarationOutcome, missing_declaration_outcome},
+};
 
 use crate::discover::{
     DiscoverySource, DiscoverySources, SwiftDiscoverError, load_discovery_sources,
@@ -966,41 +969,37 @@ fn enrich_components(
         });
         if let Some(declaration) = declaration {
             // Preserve prior facts when a damaged file still produces a partial declaration.
-            if damaged_paths.contains(
-                &declaration
+            if let Some(details) = &mut component.details
+                && declaration
                     .details
                     .source_evidence
                     .as_ref()
-                    .map(|evidence| evidence.path.clone())
-                    .unwrap_or_default(),
-            ) && component.details.is_some()
+                    .is_some_and(|evidence| damaged_paths.contains(&evidence.path))
             {
-                if let Some(details) = &mut component.details {
-                    details.status = RegistryExtractionStatus::Stale;
-                }
+                details.status = RegistryExtractionStatus::Stale;
                 continue;
             }
             component.details = Some(declaration.details.clone());
             continue;
         }
-        let evidence_damaged = component
-            .details
-            .as_ref()
-            .and_then(|details| details.source_evidence.as_ref())
-            .is_some_and(|evidence| damaged_paths.contains(&evidence.path));
-        if evidence_damaged {
-            if let Some(details) = &mut component.details {
-                details.status = RegistryExtractionStatus::Stale;
+        match missing_declaration_outcome(
+            component.details.as_ref(),
+            !damaged_paths.is_empty(),
+            |path| damaged_paths.iter().any(|damaged| damaged == path),
+        ) {
+            MissingDeclarationOutcome::MarkStale => {
+                if let Some(details) = &mut component.details {
+                    details.status = RegistryExtractionStatus::Stale;
+                }
             }
-            continue;
+            MissingDeclarationOutcome::Retain => {}
+            MissingDeclarationOutcome::Unavailable => {
+                component.details = Some(unavailable(
+                    "source_evidence",
+                    "no matching public Swift View or function declaration was observed",
+                ));
+            }
         }
-        if component.details.is_some() && !damaged_paths.is_empty() {
-            continue;
-        }
-        component.details = Some(unavailable(
-            "source_evidence",
-            "no matching public Swift View or function declaration was observed",
-        ));
     }
 }
 
