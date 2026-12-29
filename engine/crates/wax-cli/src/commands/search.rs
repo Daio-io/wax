@@ -7,7 +7,8 @@ use std::path::PathBuf;
 use thiserror::Error;
 use wax_contract::{
     LanguageId, RegistryDetailResponse, RegistryEntryKind, RegistryExtractionStatus,
-    RegistryLookupError, RegistryLookupErrorCode, RegistrySearchResponse, RegistrySnapshotRef,
+    RegistryLookupError, RegistryLookupErrorCode, RegistrySearchResponse, RegistrySearchResult,
+    RegistrySnapshotRef, TokenCategory,
 };
 use wax_core::paths::{PathsError, WaxHome};
 use wax_core::registry_cache::RegistrySnapshot;
@@ -15,8 +16,8 @@ use wax_core::registry_lookup::{
     RegistryLookupOptions, resolve_lookup_snapshots, resolve_lookup_snapshots_by_digest,
 };
 use wax_core::registry_search::{
-    RegistryEntryMatch, RegistrySearchOptions, lookup_registry_entry, search_registry_entries,
-    select_registry_entry,
+    RegistryEntryMatch, RegistrySearchOptions, list_registry_entries, lookup_registry_entry,
+    registry_inventory, search_registry_entries, select_registry_entry,
 };
 
 use crate::cli::LookupStdoutFormat;
@@ -47,10 +48,14 @@ pub struct SearchCommandOptions {
     pub lookup: LookupCommandOptions,
     /// Fuzzy search queries. More than one requires `compact`.
     pub queries: Vec<String>,
+    /// List all entries instead of searching by query.
+    pub all: bool,
+    /// Optional token category filter for inventory listings.
+    pub category: Option<TokenCategory>,
     /// Optional entry-kind filter.
     pub kind: Option<RegistryEntryKind>,
     /// Maximum results across every selected snapshot.
-    pub limit: u32,
+    pub limit: Option<u32>,
     /// Whether to emit the terse agent-oriented shortlist.
     pub compact: bool,
     /// Whether compact output also prints each query's top result as detail.
@@ -119,11 +124,26 @@ pub fn run_search(
         )
         .into());
     }
+    if options.category.is_some() && options.kind == Some(RegistryEntryKind::Component) {
+        return Err(RegistryLookupError::new(
+            RegistryLookupErrorCode::InvalidArgument,
+            "--category cannot be used with --kind component",
+        )
+        .into());
+    }
     let snapshots = resolve_snapshots(&options.lookup, None)?;
+    if options.all {
+        let mut results =
+            list_registry_entries(&snapshots, options.kind, options.category, options.limit)?;
+        // Group after applying the global limit. The stable sort preserves
+        // entry ID order within each snapshot.
+        results.sort_by(|left, right| snapshot_key(left).cmp(&snapshot_key(right)));
+        return write_search_compact(&results, &snapshots, writer);
+    }
     let search_options = RegistrySearchOptions {
         kind: options.kind,
         language: options.lookup.language.clone(),
-        limit: Some(options.limit),
+        limit: options.limit,
     };
     let several = options.queries.len() > 1;
     for query in &options.queries {
@@ -134,7 +154,7 @@ pub fn run_search(
         if several {
             writeln!(writer, "query={}", compact_field(query)).map_err(write_error)?;
         }
-        write_search_compact(&response, writer)?;
+        write_search_compact(&response.results, &snapshots, writer)?;
         if options.details
             && let Some(top) = response.results.first()
         {
@@ -233,28 +253,48 @@ fn write_search_output(
     }
 }
 
+fn snapshot_key(result: &RegistrySearchResult) -> (&str, &str, &str) {
+    (
+        result.snapshot.source.as_str(),
+        result.snapshot.language.as_str(),
+        result.snapshot.digest.as_str(),
+    )
+}
+
 /// Writes `results=N`, then one `snapshot` line per run of results from the same
 /// snapshot followed by `kind<TAB>id<TAB>label` lines, so snapshot identity is
 /// printed once instead of on every result. `source=` is added to snapshot
-/// lines only when the results come from more than one source.
+/// lines only when the results come from more than one source. Empty results
+/// are followed by the selected snapshots' inventory.
 fn write_search_compact(
-    response: &RegistrySearchResponse,
+    results: &[RegistrySearchResult],
+    snapshots: &[RegistrySnapshot],
     writer: &mut impl Write,
 ) -> Result<(), SearchCommandError> {
-    writeln!(writer, "results={}", response.results.len()).map_err(write_error)?;
+    writeln!(writer, "results={}", results.len()).map_err(write_error)?;
+    if results.is_empty() {
+        let inventory = registry_inventory(snapshots);
+        let categories = inventory
+            .token_categories
+            .iter()
+            .map(|(category, count)| format!("{category}:{count}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        return writeln!(
+            writer,
+            "inventory\tcomponents={}\ttokens={}\ttoken_categories={categories}",
+            inventory.components, inventory.tokens,
+        )
+        .map_err(write_error);
+    }
     // Detail calls reuse the search's source selectors, so the source is only
     // needed to tell snapshots apart when results come from several sources.
-    let multiple_sources = response
-        .results
+    let multiple_sources = results
         .iter()
-        .any(|result| result.snapshot.source != response.results[0].snapshot.source);
+        .any(|result| result.snapshot.source != results[0].snapshot.source);
     let mut current: Option<(&str, &str, &str)> = None;
-    for result in &response.results {
-        let snapshot = (
-            result.snapshot.source.as_str(),
-            result.snapshot.language.as_str(),
-            result.snapshot.digest.as_str(),
-        );
+    for result in results {
+        let snapshot = snapshot_key(result);
         if current != Some(snapshot) {
             write!(
                 writer,
@@ -858,20 +898,14 @@ mod tests {
 
     #[test]
     fn compact_search_names_sources_only_when_results_span_several() {
-        let response: RegistrySearchResponse = serde_json::from_value(serde_json::json!({
-            "schema_version": 1,
-            "query": "button",
-            "filters": { "limit": 20 },
-            "snapshots": [],
-            "results": [
-                result("file:a.json", "aaa", "a.button"),
-                result("file:a.json", "aaa", "a.icon-button"),
-                result("file:b.json", "bbb", "b.button")
-            ]
-        }))
+        let results: Vec<RegistrySearchResult> = serde_json::from_value(serde_json::json!([
+            result("file:a.json", "aaa", "a.button"),
+            result("file:a.json", "aaa", "a.icon-button"),
+            result("file:b.json", "bbb", "b.button")
+        ]))
         .unwrap();
         let mut out = Vec::new();
-        write_search_compact(&response, &mut out).unwrap();
+        write_search_compact(&results, &[], &mut out).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
             concat!(

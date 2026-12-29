@@ -19,9 +19,13 @@ sequences are in [examples/search-and-use.md](examples/search-and-use.md).
 
 ## Outcomes and failures
 
-- `results=0` (or JSON `results: []`) is a successful search with no matches.
-  Say no registry-backed option was found; refine the query or ask whether a
-  local implementation is acceptable.
+- `results=0` (or JSON `results: []`) means no entries matched the query.
+  For a token miss, read the compact `inventory` line and follow the
+  [lookup workflow](SKILL.md#workflow). If the desired category or `unknown`
+  appears in `token_categories`, check the full token listing with
+  `wax search --all --kind token --compact` before choosing a fallback.
+  For a component miss, refine the query or ask whether a local implementation
+  is acceptable.
 - A typed ambiguity error means the context is insufficient. Select a
   configured app, remembered id, explicit source, or language instead of
   guessing.

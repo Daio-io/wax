@@ -150,18 +150,21 @@ accepts the same arguments. New scripts should prefer the namespaced command.
 
 ## `wax search`
 
-Fuzzy-search registry components and tokens.
+Fuzzy-search or list registry components and tokens.
 
 ```text
 wax search <query>... [--design-system ID_OR_SOURCE] [--language ID]
   [--offline] [--format text|json] [--tag TAG_OR_COMMIT]
   [--repo-root PATH] [--kind component|token] [--limit N] [--compact]
   [--details]
+wax search --all --compact [--kind component|token] [--category CATEGORY]
+  [--design-system ID_OR_SOURCE] [--language ID] [--offline]
+  [--tag TAG_OR_COMMIT] [--repo-root PATH] [--limit N]
 ```
 
 The output `--format` is `text` (default) or `json`. `--kind` accepts exactly
-`component` or `token`; the result limit has default: 20. `--repo-root`
-defaults to `.`. `--design-system` selects a remembered id, publisher id, or
+`component` or `token`. Use `--limit N` to cap query results (default: 20).
+`--repo-root` defaults to `.`. `--design-system` selects a remembered id, publisher id, or
 explicit path/URL. `public:<id>@<revision>` resolves an uninstalled public
 bundle without remembering it; exact snapshot detail survives catalogue
 refresh. Bare selectors preserve app/remembered precedence. Add `--tag` for explicit Git selectors and `--offline` to
@@ -186,8 +189,28 @@ With `--compact`, pass several queries to search them in one call; each block
 starts with a `query=<q>` line, and a single query prints no such line. Text and
 JSON output accept one query. `--details` (requires `--compact`) adds, after
 each query's results, a `detail<TAB><id>` line followed by the compact detail
-lines of that query's top result, read from the same snapshot. Queries with no
-results print only `results=0`.
+lines of that query's top result, read from the same snapshot.
+
+Use `--all --compact` to list entries grouped by snapshot, with one snapshot
+line per group and entries ordered by ID within each group. `--limit N` takes
+the first N matching entries by ID across all snapshots before grouping.
+`--all` conflicts with positional queries and `--details`.
+
+With `--all`, `--category CATEGORY` selects tokens in an exact registry
+category, as in `--all --kind token --category color --compact`. The supported
+categories are `color`, `spacing`, `typography`, `radius`, `elevation`,
+`aspect_ratio`, and `unknown`. Use `--category` with `--kind token` or omit
+`--kind`.
+
+An empty compact result prints `results=0` followed by one tab-separated
+inventory line for the selected snapshots. Counts cover the whole inventory,
+including entries excluded by kind, category, or limit. The category list
+contains only categories present and is ordered by category name.
+
+```text
+results=0
+inventory	components=342	tokens=27	token_categories=color:20,radius:4,typography:3
+```
 
 ## `wax component`
 

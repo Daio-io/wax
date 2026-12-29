@@ -2,11 +2,12 @@
 
 use serde::Serialize;
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use wax_contract::{
     LanguageId, REGISTRY_LOOKUP_SCHEMA_VERSION, RegistryComponent, RegistryDetailResponse,
     RegistryDetails, RegistryEntryKind, RegistryLookupError, RegistryLookupErrorCode,
     RegistryMetadata, RegistryParameterTypeKind, RegistrySearchFilters, RegistrySearchResponse,
-    RegistrySearchResult, RegistryToken,
+    RegistrySearchResult, RegistryToken, TokenCategory,
 };
 
 use crate::registry_cache::RegistrySnapshot;
@@ -60,12 +61,7 @@ pub fn search_registry_entries(
     }
 
     let limit = options.limit.unwrap_or(DEFAULT_RESULT_LIMIT);
-    if limit == 0 {
-        return Err(RegistryLookupError::new(
-            RegistryLookupErrorCode::InvalidArgument,
-            "registry search limit must be positive",
-        ));
-    }
+    validate_result_limit(Some(limit))?;
 
     let search_query = SearchQuery::new(query);
     let mut selected_snapshots = snapshots
@@ -135,6 +131,91 @@ pub fn search_registry_entries(
         diagnostics: Vec::new(),
         extra: Map::new(),
     })
+}
+
+/// Counts of entries and token categories across selected snapshots.
+#[derive(Debug, Default)]
+pub struct RegistryInventory {
+    /// Total component entries.
+    pub components: usize,
+    /// Total token entries.
+    pub tokens: usize,
+    /// Token counts by registry category name.
+    pub token_categories: BTreeMap<&'static str, usize>,
+}
+
+/// Summarizes the supplied snapshots before applying entry filters.
+pub fn registry_inventory(snapshots: &[RegistrySnapshot]) -> RegistryInventory {
+    let mut inventory = RegistryInventory::default();
+    for snapshot in snapshots {
+        inventory.components += snapshot.document.components.len();
+        inventory.tokens += snapshot.document.tokens.len();
+        for token in &snapshot.document.tokens {
+            *inventory
+                .token_categories
+                .entry(token_category_name(token))
+                .or_default() += 1;
+        }
+    }
+    inventory
+}
+
+/// Lists entries from the supplied snapshots in id order, optionally restricted by kind.
+///
+/// A category restricts the listing to tokens in that registry category.
+/// An omitted limit returns every matching entry.
+///
+/// # Errors
+///
+/// Returns [`RegistryLookupErrorCode::InvalidArgument`] when the limit is zero.
+pub fn list_registry_entries(
+    snapshots: &[RegistrySnapshot],
+    kind: Option<RegistryEntryKind>,
+    category: Option<TokenCategory>,
+    limit: Option<u32>,
+) -> Result<Vec<RegistrySearchResult>, RegistryLookupError> {
+    validate_result_limit(limit)?;
+    let mut results = Vec::new();
+    for snapshot in snapshots {
+        if category.is_none() && kind != Some(RegistryEntryKind::Token) {
+            results.extend(
+                snapshot
+                    .document
+                    .components
+                    .iter()
+                    .map(|entry| component_result(snapshot, entry)),
+            );
+        }
+        if kind != Some(RegistryEntryKind::Component) {
+            results.extend(
+                snapshot
+                    .document
+                    .tokens
+                    .iter()
+                    .filter(|entry| category.is_none_or(|category| entry.category == category))
+                    .map(|entry| token_result(snapshot, entry)),
+            );
+        }
+    }
+    results.sort_by(|left, right| {
+        left.id
+            .cmp(&right.id)
+            .then_with(|| result_key(left).cmp(&result_key(right)))
+    });
+    if let Some(limit) = limit {
+        results.truncate(limit as usize);
+    }
+    Ok(results)
+}
+
+fn validate_result_limit(limit: Option<u32>) -> Result<(), RegistryLookupError> {
+    if limit == Some(0) {
+        return Err(RegistryLookupError::new(
+            RegistryLookupErrorCode::InvalidArgument,
+            "registry search limit must be positive",
+        ));
+    }
+    Ok(())
 }
 
 /// Retrieves one complete registry entry by its exact kind and id.
@@ -532,8 +613,6 @@ fn parameter_type_kind_name(kind: RegistryParameterTypeKind) -> &'static str {
 }
 
 fn token_category_name(token: &RegistryToken) -> &'static str {
-    use wax_contract::TokenCategory;
-
     match token.category {
         TokenCategory::Color => "color",
         TokenCategory::Spacing => "spacing",

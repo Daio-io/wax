@@ -2,7 +2,7 @@
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
-use wax_contract::LanguageId;
+use wax_contract::{LanguageId, TokenCategory};
 use wax_lang_api::build_version;
 
 use crate::commands::language::LanguageInstallSpec;
@@ -26,7 +26,7 @@ pub enum Commands {
     Init(InitArgs),
     /// Discover and manage design-system registries.
     Registry(RegistryCli),
-    /// Fuzzy-search design-system registry components and tokens.
+    /// Search or list design-system registry components and tokens.
     Search(SearchArgs),
     /// Show one exact registry component by id.
     Component(DetailArgs),
@@ -60,6 +60,40 @@ pub enum SearchEntryKind {
     Component,
     /// Token registry entries.
     Token,
+}
+
+/// Token-category filter for `wax search --all`.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum SearchTokenCategory {
+    /// Color tokens.
+    Color,
+    /// Spacing tokens.
+    Spacing,
+    /// Typography tokens.
+    Typography,
+    /// Radius tokens.
+    Radius,
+    /// Elevation tokens.
+    Elevation,
+    /// Aspect ratio tokens.
+    #[value(name = "aspect_ratio")]
+    AspectRatio,
+    /// Unclassified tokens.
+    Unknown,
+}
+
+impl From<SearchTokenCategory> for TokenCategory {
+    fn from(category: SearchTokenCategory) -> Self {
+        match category {
+            SearchTokenCategory::Color => Self::Color,
+            SearchTokenCategory::Spacing => Self::Spacing,
+            SearchTokenCategory::Typography => Self::Typography,
+            SearchTokenCategory::Radius => Self::Radius,
+            SearchTokenCategory::Elevation => Self::Elevation,
+            SearchTokenCategory::AspectRatio => Self::AspectRatio,
+            SearchTokenCategory::Unknown => Self::Unknown,
+        }
+    }
 }
 
 /// Shared flags for search and detail lookup commands.
@@ -96,22 +130,34 @@ pub struct LookupCommonArgs {
 #[derive(Debug, Args)]
 pub struct SearchArgs {
     /// Fuzzy search query. With `--compact`, pass several to search them in one call.
-    #[arg(value_name = "QUERY", required = true, num_args = 1..)]
+    #[arg(value_name = "QUERY", required_unless_present = "all", num_args = 1..)]
     pub queries: Vec<String>,
+    /// List registry entries by snapshot and by ID within each snapshot. Requires `--compact`.
+    #[arg(long, requires = "compact", conflicts_with = "queries")]
+    pub all: bool,
+    /// List only tokens in this registry category. Requires `--all`.
+    #[arg(
+        long,
+        requires = "all",
+        conflicts_with = "queries",
+        value_enum,
+        value_name = "CATEGORY"
+    )]
+    pub category: Option<SearchTokenCategory>,
     #[command(flatten)]
     /// Shared lookup selection flags.
     pub common: LookupCommonArgs,
     /// Restrict results to components or tokens.
     #[arg(long, value_enum)]
     pub kind: Option<SearchEntryKind>,
-    /// Maximum results across every selected snapshot.
-    #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32))]
-    pub limit: u32,
+    /// Maximum results (default: 20 for a query, unlimited with `--all`).
+    #[arg(long)]
+    pub limit: Option<u32>,
     /// Emit a terse agent-oriented shortlist instead of rich text.
     #[arg(long, conflicts_with = "format")]
     pub compact: bool,
     /// With `--compact`, also print each query's top result as compact detail.
-    #[arg(long, requires = "compact")]
+    #[arg(long, requires = "compact", conflicts_with = "all")]
     pub details: bool,
 }
 

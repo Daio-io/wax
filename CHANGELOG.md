@@ -37,6 +37,12 @@
 
 ### Added
 
+- `wax search --all --compact` lists registry entries in id order, with
+  optional kind and token category filters. Empty compact results show
+  component and token counts and the available token categories. The
+  `wax-search` skill searches both kinds together and lists tokens once
+  when a task needs them.
+
 - `wax search --compact` accepts several queries in one call, and `--details`
   prints each query's top result as compact detail from the same snapshot, so
   agents can search and inspect components in one round trip. The `wax-search`
