@@ -10,11 +10,13 @@ use wax_contract::{
     RegistryLookupError, RegistryLookupErrorCode, RegistrySearchResponse, RegistrySnapshotRef,
 };
 use wax_core::paths::{PathsError, WaxHome};
+use wax_core::registry_cache::RegistrySnapshot;
 use wax_core::registry_lookup::{
     RegistryLookupOptions, resolve_lookup_snapshots, resolve_lookup_snapshots_by_digest,
 };
 use wax_core::registry_search::{
-    RegistrySearchOptions, lookup_registry_entry, search_registry_entries,
+    RegistryEntryMatch, RegistrySearchOptions, lookup_registry_entry, search_registry_entries,
+    select_registry_entry,
 };
 
 use crate::cli::LookupStdoutFormat;
@@ -146,21 +148,18 @@ pub fn run_search(
 /// read from the same snapshot that produced the result so the handoff stays
 /// snapshot-pinned without a separate `--snapshot` call.
 fn write_top_result_detail(
-    snapshots: &[wax_core::registry_cache::RegistrySnapshot],
+    snapshots: &[RegistrySnapshot],
     top: &wax_contract::RegistrySearchResult,
     writer: &mut impl Write,
 ) -> Result<(), SearchCommandError> {
-    let pinned = snapshots
-        .iter()
-        .filter(|snapshot| {
-            snapshot.reference.digest == top.snapshot.digest
-                && snapshot.reference.source == top.snapshot.source
-                && snapshot.reference.language == top.snapshot.language
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let detail = lookup_registry_entry(&pinned, top.kind, &top.id)?;
-    let (siblings, more) = same_file_siblings(snapshots, &detail);
+    let pinned = snapshots.iter().filter(|snapshot| {
+        snapshot.reference.digest == top.snapshot.digest
+            && snapshot.reference.source == top.snapshot.source
+            && snapshot.reference.language == top.snapshot.language
+    });
+    let selected = select_registry_entry(pinned, top.kind, &top.id)?;
+    let detail = selected.to_detail()?;
+    let (siblings, more) = same_file_siblings(&selected);
     writeln!(writer, "detail\t{}", compact_field(&top.id)).map_err(write_error)?;
     for line in compact_detail_body(&detail, &siblings, more) {
         writeln!(writer, "{line}").map_err(write_error)?;
@@ -179,11 +178,13 @@ pub fn run_detail(
     writer: &mut impl Write,
 ) -> Result<(), SearchCommandError> {
     let snapshots = resolve_snapshots(&options.lookup, options.snapshot_digest.as_deref())?;
-    let response = lookup_registry_entry(&snapshots, options.kind, &options.id)?;
     if options.compact {
-        let (siblings, more) = same_file_siblings(&snapshots, &response);
+        let selected = select_registry_entry(&snapshots, options.kind, &options.id)?;
+        let response = selected.to_detail()?;
+        let (siblings, more) = same_file_siblings(&selected);
         write_detail_compact(&response, &siblings, more, writer)
     } else {
+        let response = lookup_registry_entry(&snapshots, options.kind, &options.id)?;
         write_detail_output(options.lookup.format, &response, writer)
     }
 }
@@ -203,7 +204,7 @@ pub fn write_lookup_error_json(
 fn resolve_snapshots(
     options: &LookupCommandOptions,
     snapshot_digest: Option<&str>,
-) -> Result<Vec<wax_core::registry_cache::RegistrySnapshot>, SearchCommandError> {
+) -> Result<Vec<RegistrySnapshot>, SearchCommandError> {
     let state_path = resolve_wax_home(options.wax_home.as_ref())?.state_file();
     let base = RegistryLookupOptions {
         repo_root: options.repo_root.clone(),
@@ -424,49 +425,43 @@ fn deprecation_text(details: &serde_json::Value) -> Option<String> {
 }
 
 /// Components declared in the same source file as a component entry, such as
-/// `CardHeader` next to `Card`. Matching on the file rather than the package
-/// keeps single-package libraries from listing every export. Returns at most
-/// `MAX_SIBLINGS` siblings and the count left out.
-fn same_file_siblings(
-    snapshots: &[wax_core::registry_cache::RegistrySnapshot],
-    response: &RegistryDetailResponse,
-) -> (Vec<serde_json::Value>, usize) {
+/// `CardHeader` next to `Card`. Requiring the same file keeps single-package
+/// libraries from listing every export. Returns at most `MAX_SIBLINGS`
+/// siblings and the count left out.
+fn same_file_siblings(selected: &RegistryEntryMatch<'_>) -> (Vec<serde_json::Value>, usize) {
     const MAX_SIBLINGS: usize = 12;
-    let source_path = |value: &serde_json::Value| {
-        value
-            .get("details")
-            .and_then(|details| details.get("source_evidence"))
-            .and_then(|evidence| entry_str(evidence, "path"))
-            .map(str::to_owned)
-    };
-    if response.kind != RegistryEntryKind::Component {
-        return (Vec::new(), 0);
-    }
-    let (Some(path), Some(id)) = (
-        source_path(&response.entry),
-        entry_str(&response.entry, "id"),
-    ) else {
+    let Some(target) = selected.component() else {
         return (Vec::new(), 0);
     };
-    let package = entry_str(&response.entry, "package");
-    let Some(snapshot) = snapshots.iter().find(|snapshot| {
-        snapshot.reference.digest == response.snapshot.digest
-            && snapshot.reference.language == response.snapshot.language
-            && snapshot.reference.source == response.snapshot.source
-    }) else {
+    let Some(evidence) = target
+        .details
+        .as_ref()
+        .and_then(|details| details.source_evidence.as_ref())
+    else {
         return (Vec::new(), 0);
     };
-    let mut siblings = snapshot
+    let mut siblings = selected
+        .snapshot()
         .document
         .components
         .iter()
-        .filter(|component| component.id != id && component.package.as_deref() == package)
-        .filter_map(|component| serde_json::to_value(component).ok())
-        .filter(|value| source_path(value).as_deref() == Some(path.as_str()))
+        .filter(|component| {
+            component.id != target.id
+                && component.package == target.package
+                && component
+                    .details
+                    .as_ref()
+                    .and_then(|details| details.source_evidence.as_ref())
+                    .is_some_and(|candidate| candidate.path == evidence.path)
+        })
         .collect::<Vec<_>>();
-    siblings.sort_by(|left, right| entry_str(left, "id").cmp(&entry_str(right, "id")));
+    siblings.sort_by(|left, right| left.id.cmp(&right.id));
     let more = siblings.len().saturating_sub(MAX_SIBLINGS);
     siblings.truncate(MAX_SIBLINGS);
+    let siblings = siblings
+        .into_iter()
+        .filter_map(|component| serde_json::to_value(component).ok())
+        .collect();
     (siblings, more)
 }
 
