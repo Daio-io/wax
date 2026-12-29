@@ -18,7 +18,10 @@ use wax_contract::{
 };
 use wax_lang_api::{
     DiscoverRegistryRequest, DiscoverRegistryResult,
-    discover::{DISCOVERED_REACT_DEFAULT_IMPORTS, doc_tag_suffix},
+    discover::{
+        DISCOVERED_REACT_DEFAULT_IMPORTS, MissingDeclarationOutcome, doc_tag_suffix,
+        missing_declaration_outcome,
+    },
 };
 
 use crate::component_detect::{LocalValue, module_export_name, simple_binding_ident};
@@ -1867,28 +1870,24 @@ fn enrich_components(
             continue;
         }
 
-        let evidence_damaged = component
-            .details
-            .as_ref()
-            .and_then(|details| details.source_evidence.as_ref())
-            .is_some_and(|evidence| damaged_paths.contains_key(&evidence.path));
-        if evidence_damaged {
-            if let Some(details) = &mut component.details {
-                details.status = RegistryExtractionStatus::Stale;
+        match missing_declaration_outcome(
+            component.details.as_ref(),
+            !damaged_paths.is_empty(),
+            |path| damaged_paths.contains_key(path),
+        ) {
+            MissingDeclarationOutcome::MarkStale => {
+                if let Some(details) = &mut component.details {
+                    details.status = RegistryExtractionStatus::Stale;
+                }
             }
-            continue;
+            MissingDeclarationOutcome::Retain => {}
+            MissingDeclarationOutcome::Unavailable => {
+                component.details = Some(unavailable(
+                    "source_evidence",
+                    "no matching exported React component declaration was observed",
+                ));
+            }
         }
-
-        // Unrelated parse damage is incomplete evidence: preserve prior facts instead of
-        // generating removals. Only emit unavailable when the scan had no damage.
-        if component.details.is_some() && !damaged_paths.is_empty() {
-            continue;
-        }
-
-        component.details = Some(unavailable(
-            "source_evidence",
-            "no matching exported React component declaration was observed",
-        ));
     }
 }
 

@@ -849,7 +849,7 @@ fun SecondaryButton() {}
         }]
     }))
     .unwrap();
-    let request = DiscoverRegistryRequest {
+    let mut request = DiscoverRegistryRequest {
         api_version: WIRE_API_VERSION,
         language_id: "compose".try_into().unwrap(),
         repo_root: tempdir.path().to_string_lossy().into_owned(),
@@ -879,6 +879,11 @@ fun SecondaryButton() {}
         "expected partial-tree damage diagnostics, got {:?}",
         result.diagnostics
     );
+
+    request.registry.components[0].details = None;
+    let first_observation =
+        discover_registry_details(&request).expect("partial parse should be recoverable");
+    assert_eq!(first_observation.document.components[0].details, None);
     Ok(())
 }
 

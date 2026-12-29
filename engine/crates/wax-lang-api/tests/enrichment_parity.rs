@@ -359,3 +359,116 @@ export function RichButton({ variant }: { variant: Variant }) {
         assert_eq!(parameter.allowed_values, ["primary", "secondary"]);
     }
 }
+
+#[test]
+fn parser_packs_share_missing_declaration_rediscovery_semantics() {
+    let cases = [
+        (
+            "compose",
+            "kt",
+            "@Composable\nfun Broken(",
+            "/** Fresh documentation. */\n@Composable\nfun Healthy() {}",
+            "no matching directly declared Compose declaration was observed",
+        ),
+        (
+            "react",
+            "tsx",
+            "export const Broken = (",
+            "/** Fresh documentation. */\nexport function Healthy() { return <span />; }",
+            "no matching exported React component declaration was observed",
+        ),
+        (
+            "swift",
+            "swift",
+            "public struct Broken: View {\n",
+            "/// Fresh documentation.\npublic struct Healthy: View {\n public init() {}\n public var body: some View { EmptyView() }\n}",
+            "no matching public Swift View or function declaration was observed",
+        ),
+    ];
+
+    for (language, extension, broken, healthy, reason) in cases {
+        let repo = tempfile::tempdir().unwrap();
+        let broken_path = format!("Broken.{extension}");
+        std::fs::write(repo.path().join(&broken_path), broken).unwrap();
+        std::fs::write(repo.path().join(format!("Healthy.{extension}")), healthy).unwrap();
+
+        let prior = json!({
+            "status": "partial",
+            "documentation": "Prior documentation.",
+            "source_evidence": {"path": broken_path, "start_line": 2, "end_line": 3},
+            "signature": {"type_text": "Prior signature"},
+            "custom_facts": {"reviewed": true}
+        });
+        let mut unrelated = prior.clone();
+        unrelated["source_evidence"]["path"] = json!(format!("Other.{extension}"));
+        let mut no_evidence = unrelated.clone();
+        no_evidence
+            .as_object_mut()
+            .unwrap()
+            .remove("source_evidence");
+        let request = DiscoverRegistryRequest {
+            api_version: WIRE_API_VERSION,
+            language_id: language.try_into().unwrap(),
+            repo_root: repo.path().to_string_lossy().into_owned(),
+            roots: vec![".".to_owned()],
+            registry: serde_json::from_value(json!({
+                "schema_version": 1,
+                "components": [
+                    {"id": "broken", "symbol": "Broken", "details": prior},
+                    {"id": "other", "symbol": "Other", "details": unrelated},
+                    {"id": "pathless", "symbol": "Pathless", "details": no_evidence},
+                    {"id": "unknown", "symbol": "Unknown"},
+                    {"id": "healthy", "symbol": "Healthy", "details": unrelated}
+                ]
+            }))
+            .unwrap(),
+        };
+        let rediscover = || match language {
+            "compose" => compose_details(&request).unwrap(),
+            "react" => react_details(&request).unwrap(),
+            "swift" => swift_details(&request).unwrap(),
+            _ => unreachable!(),
+        };
+
+        let damaged = rediscover();
+        assert!(
+            damaged.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == "parse_failed"
+                    && diagnostic
+                        .location
+                        .as_ref()
+                        .is_some_and(|location| location.file == broken_path)
+            }),
+            "{language}: expected a diagnostic for {broken_path}"
+        );
+        let mut stale = prior;
+        stale["status"] = json!("stale");
+        let unavailable = json!({
+            "status": "unavailable",
+            "field_gaps": [{"field": "source_evidence", "reason": reason}]
+        });
+        let details = |document: &RegistryDocument, index: usize| {
+            serde_json::to_value(&document.components[index].details).unwrap()
+        };
+        assert_eq!(details(&damaged.document, 0), stale, "{language}");
+        assert_eq!(details(&damaged.document, 1), unrelated, "{language}");
+        assert_eq!(details(&damaged.document, 2), no_evidence, "{language}");
+        assert_eq!(details(&damaged.document, 3), unavailable, "{language}");
+        assert_eq!(
+            details(&damaged.document, 4)["documentation"],
+            "Fresh documentation.",
+            "{language}"
+        );
+
+        std::fs::remove_file(repo.path().join(broken_path)).unwrap();
+        let clean = rediscover();
+        assert!(
+            clean.diagnostics.is_empty(),
+            "{language}: {:?}",
+            clean.diagnostics
+        );
+        for index in 0..4 {
+            assert_eq!(details(&clean.document, index), unavailable, "{language}");
+        }
+    }
+}

@@ -1,6 +1,7 @@
 //! Shared registry discovery types for language packs and the engine.
 
 use serde::{Deserialize, Serialize};
+use wax_contract::RegistryDetails;
 
 /// Diagnostic code for a file skipped after its registry discovery budget expired.
 ///
@@ -11,6 +12,47 @@ pub const DISCOVERY_FILE_TIMEOUT: &str = "discovery_file_timeout";
 ///
 /// An empty array records that prior generated imports were cleared.
 pub const DISCOVERED_REACT_DEFAULT_IMPORTS: &str = "discovered_react_default_imports";
+
+/// How to handle prior component details when rediscovery finds no declaration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingDeclarationOutcome {
+    /// Set the prior extraction status to stale and preserve its other facts.
+    MarkStale,
+    /// Preserve the prior details, including their extraction status.
+    Retain,
+    /// Report an unavailable declaration using the pack's reason.
+    Unavailable,
+}
+
+/// Decides what to report after the pack has exhausted its declaration lookup.
+///
+/// Damage anywhere in the scanned sources makes a missing declaration inconclusive
+/// evidence of removal, so prior details are preserved. If the prior evidence path
+/// is damaged, only the extraction status changes to stale. If there are no prior
+/// details, the declaration is reported as unavailable even when sources are damaged.
+///
+/// `has_damage` indicates whether any source was damaged. `is_damaged_path` checks
+/// the prior evidence path against the pack's damaged sources, if a path exists.
+#[must_use]
+pub fn missing_declaration_outcome(
+    prior: Option<&RegistryDetails>,
+    has_damage: bool,
+    is_damaged_path: impl FnOnce(&str) -> bool,
+) -> MissingDeclarationOutcome {
+    let Some(prior) = prior.filter(|_| has_damage) else {
+        return MissingDeclarationOutcome::Unavailable;
+    };
+
+    if prior
+        .source_evidence
+        .as_ref()
+        .is_some_and(|evidence| is_damaged_path(&evidence.path))
+    {
+        MissingDeclarationOutcome::MarkStale
+    } else {
+        MissingDeclarationOutcome::Retain
+    }
+}
 
 /// One design-system component symbol discovered from source, with optional package identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

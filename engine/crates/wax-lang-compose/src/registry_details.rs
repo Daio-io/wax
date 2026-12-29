@@ -9,7 +9,10 @@ use wax_contract::{
     RegistryDocument, RegistryExtractionStatus, RegistryFieldGap, RegistryParameter,
     RegistryParameterTypeKind, RegistrySignature, RegistrySourceEvidence, RegistrySourceKind,
 };
-use wax_lang_api::{DiscoverRegistryRequest, DiscoverRegistryResult, discover::doc_tag_suffix};
+use wax_lang_api::{
+    DiscoverRegistryRequest, DiscoverRegistryResult,
+    discover::{MissingDeclarationOutcome, doc_tag_suffix, missing_declaration_outcome},
+};
 
 use crate::discover::{
     ComposeDiscoverError, ParsedKotlinSourceFile, collect_and_parse_kotlin_sources,
@@ -959,26 +962,22 @@ fn enrich_components(
             continue;
         }
 
-        let evidence_damaged = component
-            .details
-            .as_ref()
-            .and_then(|details| details.source_evidence.as_ref())
-            .is_some_and(|evidence| damaged_paths.contains(&evidence.path));
-        if evidence_damaged {
-            mark_details_stale(&mut component.details);
-            continue;
+        match missing_declaration_outcome(
+            component.details.as_ref(),
+            !damaged_paths.is_empty(),
+            |path| damaged_paths.iter().any(|damaged| damaged == path),
+        ) {
+            MissingDeclarationOutcome::MarkStale => {
+                mark_details_stale(&mut component.details);
+            }
+            MissingDeclarationOutcome::Retain => {}
+            MissingDeclarationOutcome::Unavailable => {
+                component.details = Some(unavailable(
+                    "source_evidence",
+                    "no matching directly declared Compose declaration was observed",
+                ));
+            }
         }
-
-        // Unrelated parse damage is incomplete evidence: preserve prior facts instead of
-        // generating removals. Only emit unavailable when the scan had no damage.
-        if component.details.is_some() && !damaged_paths.is_empty() {
-            continue;
-        }
-
-        component.details = Some(unavailable(
-            "source_evidence",
-            "no matching directly declared Compose declaration was observed",
-        ));
     }
 }
 
