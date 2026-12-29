@@ -26,7 +26,7 @@ pub enum Commands {
     Init(InitArgs),
     /// Discover and manage design-system registries.
     Registry(RegistryCli),
-    /// Fuzzy-search design-system registry components and tokens.
+    /// Search or list design-system registry components and tokens.
     Search(SearchArgs),
     /// Show one exact registry component by id.
     Component(DetailArgs),
@@ -96,17 +96,23 @@ pub struct LookupCommonArgs {
 #[derive(Debug, Args)]
 pub struct SearchArgs {
     /// Fuzzy search query. With `--compact`, pass several to search them in one call.
-    #[arg(value_name = "QUERY", required = true, num_args = 1..)]
+    #[arg(value_name = "QUERY", required_unless_present = "all", num_args = 1..)]
     pub queries: Vec<String>,
+    /// List registry entries ordered by id. Requires `--compact`.
+    #[arg(long, requires = "compact", conflicts_with = "queries")]
+    pub all: bool,
+    /// List only tokens in this registry category. Requires `--all`.
+    #[arg(long, requires = "all", value_name = "CATEGORY")]
+    pub category: Option<String>,
     #[command(flatten)]
     /// Shared lookup selection flags.
     pub common: LookupCommonArgs,
     /// Restrict results to components or tokens.
     #[arg(long, value_enum)]
     pub kind: Option<SearchEntryKind>,
-    /// Maximum results across every selected snapshot.
-    #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32))]
-    pub limit: u32,
+    /// Maximum results (default: 20 for a query, unlimited with `--all`).
+    #[arg(long)]
+    pub limit: Option<u32>,
     /// Emit a terse agent-oriented shortlist instead of rich text.
     #[arg(long, conflicts_with = "format")]
     pub compact: bool,

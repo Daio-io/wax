@@ -512,14 +512,19 @@ fn detail_compact_rejects_explicit_format() {
 }
 
 #[test]
-fn search_compact_no_match_is_count_only() {
+fn search_compact_no_match_reports_inventory() {
     let root = TestDir::new("search-compact-empty");
     let wax_home = root.path.join("wax-home");
     let repo = root.path.join("repo");
     fs::create_dir_all(&wax_home).unwrap();
     fs::create_dir_all(&repo).unwrap();
     let registry = root.path.join("registry.json");
-    write_registry(&registry, fixture_registry());
+    let mut fixture: Value = serde_json::from_str(fixture_registry()).unwrap();
+    fixture["tokens"].as_array_mut().unwrap().extend([
+        serde_json::json!({"id": "space.sm", "key": "space.sm", "category": "spacing"}),
+        serde_json::json!({"id": "color.secondary", "key": "color.secondary", "category": "color"}),
+    ]);
+    write_registry(&registry, &fixture.to_string());
     remember_local_registry(&wax_home, "acme", &registry);
 
     let output = run_wax(
@@ -531,11 +536,16 @@ fn search_compact_no_match_is_count_only() {
             "--design-system",
             "acme",
             "--compact",
+            "--kind",
+            "component",
         ],
     );
 
     assert!(output.status.success());
-    assert_eq!(String::from_utf8(output.stdout).unwrap(), "results=0\n");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "results=0\ninventory\tcomponents=1\ttokens=3\ttoken_categories=color:2,spacing:1\n"
+    );
 }
 
 #[test]
@@ -634,7 +644,8 @@ fn search_no_matches_is_success_with_empty_results() {
     let value: Value =
         serde_json::from_str(String::from_utf8(output.stdout).unwrap().trim()).unwrap();
     assert!(search_validator().is_valid(&value));
-    assert!(value["results"].as_array().unwrap().is_empty());
+    assert_eq!(value["results"], serde_json::json!([]));
+    assert!(value.get("inventory").is_none());
 }
 
 #[test]
@@ -1956,6 +1967,7 @@ fn search_details_prints_top_result_detail_with_siblings() {
                 "sibling ds.card-title CardTitle: props: ComponentProps<\"div\"> (from react)\n",
                 "query=unrelated-query-with-no-match\n",
                 "results=0\n",
+                "inventory\tcomponents=3\ttokens=1\ttoken_categories=color:1\n",
                 "query=color.primary\n",
                 "results=1\n",
                 "snapshot\tlanguage=react\tdigest={digest}\n",
@@ -1991,7 +2003,10 @@ fn search_details_skips_queries_without_results() {
         ],
     );
     assert!(output.status.success());
-    assert_eq!(String::from_utf8(output.stdout).unwrap(), "results=0\n");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "results=0\ninventory\tcomponents=3\ttokens=1\ttoken_categories=color:1\n"
+    );
 }
 
 #[test]
@@ -2120,4 +2135,101 @@ fn detail_accepts_identical_bytes_under_each_recorded_source() {
         );
         assert_eq!(response["entry"]["symbol"], "Button");
     }
+}
+
+#[test]
+fn search_all_lists_every_token_in_id_order_with_one_snapshot() {
+    let root = TestDir::new("search-all-tokens");
+    let registry = root.path.join("registry.json");
+    let mut fixture: Value = serde_json::from_str(fixture_registry()).unwrap();
+    fixture["tokens"] = Value::Array(
+        (0..22)
+            .rev()
+            .map(|index| {
+                let id = format!("color.{index:02}");
+                serde_json::json!({"id": id, "key": id, "category": "color"})
+            })
+            .collect(),
+    );
+    let body = fixture.to_string();
+    write_registry(&registry, &body);
+
+    let output = run_wax(
+        &root.path.join("wax-home"),
+        &root.path,
+        &[
+            "search",
+            "--all",
+            "--kind",
+            "token",
+            "--compact",
+            "--design-system",
+            "./registry.json",
+        ],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let digest = sha256_hex(body.as_bytes());
+    let mut expected = format!("results=22\nsnapshot\tlanguage=react\tdigest={digest}\n");
+    for index in 0..22 {
+        use std::fmt::Write as _;
+
+        writeln!(expected, "token\tcolor.{index:02}\tcolor.{index:02}").unwrap();
+    }
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+}
+
+#[test]
+fn search_all_filters_by_token_category_before_limiting() {
+    let root = TestDir::new("search-all-category");
+    let mut fixture: Value = serde_json::from_str(fixture_registry()).unwrap();
+    fixture["tokens"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"id": "a.spacing", "key": "space.sm", "category": "spacing"}));
+    write_registry(&root.path.join("registry.json"), &fixture.to_string());
+
+    let output = run_wax(
+        &root.path.join("wax-home"),
+        &root.path,
+        &[
+            "search",
+            "--all",
+            "--kind",
+            "token",
+            "--category",
+            "color",
+            "--limit",
+            "1",
+            "--compact",
+            "--design-system",
+            "./registry.json",
+        ],
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .skip(2)
+            .collect::<Vec<_>>(),
+        ["token\tcolor.primary\tcolor.primary"]
+    );
+}
+
+#[test]
+fn search_all_requires_compact_and_conflicts_with_queries() {
+    let root = TestDir::new("search-all-arguments");
+    let wax_home = root.path.join("wax-home");
+
+    let no_compact = run_wax(&wax_home, &root.path, &["search", "--all"]);
+    assert_eq!(no_compact.status.code(), Some(2), "{no_compact:?}");
+    assert!(String::from_utf8_lossy(&no_compact.stderr).contains("--compact"));
+
+    let with_query = run_wax(
+        &wax_home,
+        &root.path,
+        &["search", "button", "--all", "--compact"],
+    );
+    assert_eq!(with_query.status.code(), Some(2), "{with_query:?}");
+    assert!(String::from_utf8_lossy(&with_query.stderr).contains("cannot be used with"));
 }

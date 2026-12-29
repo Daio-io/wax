@@ -32,7 +32,7 @@ each top result's detail in one command:
 
 ```bash
 wax search card switch select button --design-system acme --language react \
-  --kind component --compact --limit 3 --details
+  --compact --limit 3 --details
 ```
 
 If you need details for other results, fetch them all in one command too.
@@ -44,10 +44,12 @@ If you need details for other results, fetch them all in one command too.
    `--language` when needed. Reuse the same selectors on every command, or
    export them once as `WAX_DESIGN_SYSTEM` and `WAX_LANGUAGE`; flags still win.
 2. **Search and detail in one call.** Put every intent in one command:
-   `wax search card switch "select menu" --kind component --compact --limit 3 --details`.
+   `wax search card switch "select menu" --compact --limit 3 --details`.
    Each query prints `query=<q>`, `results=N`, a `snapshot` line with the
    `digest`, `kind<TAB>id<TAB>label` lines, then `detail<TAB><id>` and the
-   compact facts of its top result (format below).
+   compact facts of its top result (format below). If the task needs tokens,
+   run `wax search --all --kind token --compact` once with the same selectors
+   and choose from the listed token keys.
 3. **Choose.** Use the top result's detail when it fits. If another result fits
    better, fetch it with the next step, passing the `digest` above it. If
    several fit, narrow the query or ask; never silently take the first. Rerun
@@ -69,13 +71,14 @@ If you need details for other results, fetch them all in one command too.
      gap exists. Read it only when the task needs that missing fact and you
      cannot write correct code without it.
    - `status:` appears only when extraction was not complete.
-   - For tokens, use the `key` or alias in code; `value` is evidence only.
-     Find spacing, color, and typography tokens with `wax search --kind token`
-     rather than reading theme or CSS files.
+   - For tokens, use the `key` or alias in code. Treat `value` as evidence.
    Use `--format json` only for what compact omits: source evidence,
    attachments, or raw signature text.
 5. **Implement** with the repository's conventions and verify with its tests.
 
-`results=0` means no registry match: refine the query or ask before building a
-local component. For typed errors (`offline_cache_miss`, `snapshot_mismatch`,
+After `results=0`, read the `inventory` line. If the category you need is
+absent from `token_categories`, use the codebase's convention and say which
+category was absent. If the category exists, choose from the token listing.
+For a component miss, refine the query or ask before building a local
+component. For typed errors (`offline_cache_miss`, `snapshot_mismatch`,
 ambiguity) and public-bundle adoption, read [reference.md](reference.md).

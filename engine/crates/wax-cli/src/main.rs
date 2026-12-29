@@ -200,6 +200,8 @@ fn main() {
             SearchCommandOptions {
                 lookup: lookup_options_from_common(args.common),
                 queries: args.queries,
+                category: args.category,
+                all: args.all,
                 details: args.details,
                 kind: args.kind.map(entry_kind_from_cli),
                 limit: args.limit,

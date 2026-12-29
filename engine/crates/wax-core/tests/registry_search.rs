@@ -715,3 +715,44 @@ fn one_letter_query_words_do_not_widen_results() {
     assert_eq!(search_ids(components.clone(), "a button"), ["ds.button"]);
     assert!(search_ids(components, "a b").is_empty());
 }
+
+#[test]
+fn inventory_listing_limits_results_after_ordering_across_snapshots() {
+    let snapshots = [
+        snapshot(
+            "a-source",
+            "react",
+            registry(
+                serde_json::json!([{"id": "c", "symbol": "Card"}]),
+                serde_json::json!([{"id": "a", "key": "color.primary", "category": "color"}]),
+            ),
+        ),
+        snapshot(
+            "z-source",
+            "compose",
+            registry(
+                serde_json::json!([{"id": "b", "symbol": "Button"}]),
+                serde_json::json!([]),
+            ),
+        ),
+    ];
+    let results =
+        wax_core::registry_search::list_registry_entries(&snapshots, None, None, Some(2)).unwrap();
+    let entries: Vec<_> = results
+        .iter()
+        .map(|entry| {
+            (
+                entry.kind,
+                entry.id.as_str(),
+                entry.snapshot.source.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            (RegistryEntryKind::Token, "a", "a-source"),
+            (RegistryEntryKind::Component, "b", "z-source"),
+        ]
+    );
+}
