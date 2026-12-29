@@ -191,10 +191,16 @@ JSON output accept one query. `--details` (requires `--compact`) adds, after
 each query's results, a `detail<TAB><id>` line followed by the compact detail
 lines of that query's top result, read from the same snapshot.
 
-Use `--all --compact` to list all entries from the selected snapshots, ordered
-by id. `--all` conflicts with positional queries. Supply `--limit N` to cap the
-listing. With `--all`, `--category CATEGORY` selects tokens in an exact registry
-category, for example `--all --kind token --category color --compact`.
+Use `--all --compact` to list entries grouped by snapshot, with one snapshot
+line per group and entries ordered by ID within each group. `--limit N` takes
+the first N matching entries by ID across all snapshots before grouping.
+`--all` conflicts with positional queries and `--details`.
+
+With `--all`, `--category CATEGORY` selects tokens in an exact registry
+category, as in `--all --kind token --category color --compact`. The supported
+categories are `color`, `spacing`, `typography`, `radius`, `elevation`,
+`aspect_ratio`, and `unknown`. Use `--category` with `--kind token` or omit
+`--kind`.
 
 An empty compact result prints `results=0` followed by one tab-separated
 inventory line for the selected snapshots. Counts cover the whole inventory,

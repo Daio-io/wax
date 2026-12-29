@@ -8,7 +8,7 @@ use thiserror::Error;
 use wax_contract::{
     LanguageId, RegistryDetailResponse, RegistryEntryKind, RegistryExtractionStatus,
     RegistryLookupError, RegistryLookupErrorCode, RegistrySearchResponse, RegistrySearchResult,
-    RegistrySnapshotRef,
+    RegistrySnapshotRef, TokenCategory,
 };
 use wax_core::paths::{PathsError, WaxHome};
 use wax_core::registry_cache::RegistrySnapshot;
@@ -51,7 +51,7 @@ pub struct SearchCommandOptions {
     /// List all entries instead of searching by query.
     pub all: bool,
     /// Optional token category filter for inventory listings.
-    pub category: Option<String>,
+    pub category: Option<TokenCategory>,
     /// Optional entry-kind filter.
     pub kind: Option<RegistryEntryKind>,
     /// Maximum results across every selected snapshot.
@@ -124,14 +124,20 @@ pub fn run_search(
         )
         .into());
     }
+    if options.category.is_some() && options.kind == Some(RegistryEntryKind::Component) {
+        return Err(RegistryLookupError::new(
+            RegistryLookupErrorCode::InvalidArgument,
+            "--category cannot be used with --kind component",
+        )
+        .into());
+    }
     let snapshots = resolve_snapshots(&options.lookup, None)?;
     if options.all {
-        let results = list_registry_entries(
-            &snapshots,
-            options.kind,
-            options.category.as_deref(),
-            options.limit,
-        )?;
+        let mut results =
+            list_registry_entries(&snapshots, options.kind, options.category, options.limit)?;
+        // Group after applying the global limit. The stable sort preserves
+        // entry ID order within each snapshot.
+        results.sort_by(|left, right| snapshot_key(left).cmp(&snapshot_key(right)));
         return write_search_compact(&results, &snapshots, writer);
     }
     let search_options = RegistrySearchOptions {
@@ -247,6 +253,14 @@ fn write_search_output(
     }
 }
 
+fn snapshot_key(result: &RegistrySearchResult) -> (&str, &str, &str) {
+    (
+        result.snapshot.source.as_str(),
+        result.snapshot.language.as_str(),
+        result.snapshot.digest.as_str(),
+    )
+}
+
 /// Writes `results=N`, then one `snapshot` line per run of results from the same
 /// snapshot followed by `kind<TAB>id<TAB>label` lines, so snapshot identity is
 /// printed once instead of on every result. `source=` is added to snapshot
@@ -280,11 +294,7 @@ fn write_search_compact(
         .any(|result| result.snapshot.source != results[0].snapshot.source);
     let mut current: Option<(&str, &str, &str)> = None;
     for result in results {
-        let snapshot = (
-            result.snapshot.source.as_str(),
-            result.snapshot.language.as_str(),
-            result.snapshot.digest.as_str(),
-        );
+        let snapshot = snapshot_key(result);
         if current != Some(snapshot) {
             write!(
                 writer,

@@ -2233,3 +2233,164 @@ fn search_all_requires_compact_and_conflicts_with_queries() {
     assert_eq!(with_query.status.code(), Some(2), "{with_query:?}");
     assert!(String::from_utf8_lossy(&with_query.stderr).contains("cannot be used with"));
 }
+
+#[test]
+fn search_query_rejects_inventory_category() {
+    let root = TestDir::new("search-query-category");
+    write_registry(&root.path.join("registry.json"), fixture_registry());
+    let output = run_wax(
+        &root.path.join("wax-home"),
+        &root.path,
+        &[
+            "search",
+            "button",
+            "--category",
+            "color",
+            "--compact",
+            "--design-system",
+            "./registry.json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be used with"));
+}
+
+#[test]
+fn search_all_rejects_unknown_category_names() {
+    let root = TestDir::new("search-invalid-category");
+    write_registry(&root.path.join("registry.json"), fixture_registry());
+    for category in ["colour", "Color"] {
+        let output = run_wax(
+            &root.path.join("wax-home"),
+            &root.path,
+            &[
+                "search",
+                "--all",
+                "--category",
+                category,
+                "--compact",
+                "--design-system",
+                "./registry.json",
+            ],
+        );
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("invalid value"), "{stderr}");
+        assert!(stderr.contains("aspect_ratio"), "{stderr}");
+    }
+}
+
+#[test]
+fn search_all_rejects_details() {
+    let root = TestDir::new("search-all-details");
+    write_registry(&root.path.join("registry.json"), fixture_registry());
+    let output = run_wax(
+        &root.path.join("wax-home"),
+        &root.path,
+        &[
+            "search",
+            "--all",
+            "--details",
+            "--compact",
+            "--design-system",
+            "./registry.json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("cannot be used with"), "{stderr}");
+}
+
+#[test]
+fn search_all_rejects_category_with_component_kind() {
+    let root = TestDir::new("search-all-component-category");
+    write_registry(&root.path.join("registry.json"), fixture_registry());
+    let output = run_wax(
+        &root.path.join("wax-home"),
+        &root.path,
+        &[
+            "search",
+            "--all",
+            "--kind",
+            "component",
+            "--category",
+            "color",
+            "--compact",
+            "--design-system",
+            "./registry.json",
+        ],
+    );
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--category cannot be used with --kind component"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn search_all_groups_snapshots_after_applying_the_global_limit() {
+    let root = TestDir::new("search-all-snapshots");
+    let mut languages = serde_json::Map::new();
+    let mut registries = serde_json::Map::new();
+    for (language, ids) in [("compose", ["a", "c"]), ("react", ["b", "d"])] {
+        let source = format!("{language}.json");
+        let body = serde_json::json!({
+            "schema_version": 1, "language": language, "components": [],
+            "tokens": ids.map(|id| serde_json::json!({"id": id, "key": id, "category": "color"}))
+        })
+        .to_string();
+        write_registry(&root.path.join(&source), &body);
+        languages.insert(
+            language.into(),
+            serde_json::json!({
+                "roots": ["src"], "registry": {"source": source}
+            }),
+        );
+        registries.insert(
+            language.into(),
+            serde_json::json!({
+                "source": source, "sha256": sha256_hex(body.as_bytes())
+            }),
+        );
+    }
+    write_registry(
+        &root.path.join(".wax/wax.config.json"),
+        &serde_json::json!({
+            "schema_version": 2, "languages": languages
+        })
+        .to_string(),
+    );
+    write_registry(
+        &root.path.join(".wax/wax.lock.json"),
+        &serde_json::json!({
+            "schema_version": 2, "engine_api_version": 1, "wax_version": "0.1.0",
+            "registries": registries, "languages": {}
+        })
+        .to_string(),
+    );
+
+    let output = run_wax(
+        &root.path.join("wax-home"),
+        &root.path,
+        &[
+            "search",
+            "--all",
+            "--kind",
+            "token",
+            "--compact",
+            "--limit",
+            "3",
+        ],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<_> = stdout.lines().collect();
+    assert_eq!(lines.len(), 6, "{stdout}");
+    assert_eq!(lines[0], "results=3");
+    assert!(lines[1].starts_with("snapshot\tlanguage=compose\tdigest="));
+    assert_eq!(lines[2..4], ["token\ta\ta", "token\tc\tc"]);
+    assert!(lines[4].starts_with("snapshot\tlanguage=react\tdigest="));
+    assert_eq!(lines[5], "token\tb\tb");
+}

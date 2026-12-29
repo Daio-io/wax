@@ -49,7 +49,8 @@ If you need details for other results, fetch them all in one command too.
    `digest`, `kind<TAB>id<TAB>label` lines, then `detail<TAB><id>` and the
    compact facts of its top result (format below). If the task needs tokens,
    run `wax search --all --kind token --compact` once with the same selectors
-   and choose from the listed token keys.
+   and choose from the listed token keys. Use Wax for token discovery and
+   skip opening theme or CSS files for that lookup.
 3. **Choose.** Use the top result's detail when it fits. If another result fits
    better, fetch it with the next step, passing the `digest` above it. If
    several fit, narrow the query or ask; never silently take the first. Rerun
@@ -76,9 +77,11 @@ If you need details for other results, fetch them all in one command too.
    attachments, or raw signature text.
 5. **Implement** with the repository's conventions and verify with its tests.
 
-After `results=0`, read the `inventory` line. If the category you need is
-absent from `token_categories`, use the codebase's convention and say which
-category was absent. If the category exists, choose from the token listing.
+After `results=0`, read the `inventory` line. For a token miss, check the token
+listing if `token_categories` includes the category you need or `unknown`.
+Unclassified tokens can still fit the task. If the category is absent and
+the listing gives you no applicable unclassified token, use the codebase's
+convention and say which category was absent.
 For a component miss, refine the query or ask before building a local
 component. For typed errors (`offline_cache_miss`, `snapshot_mismatch`,
 ambiguity) and public-bundle adoption, read [reference.md](reference.md).

@@ -38,6 +38,7 @@ Run these commands at the root of an initialized app.
 ```bash
 wax search "primary action" --kind component --compact
 wax search "brand color" --kind token --format json
+wax search --all --kind token --compact
 ```
 
 Wax uses the registry pinned in the app lockfile. Outside an app, pass
@@ -48,7 +49,12 @@ A multi-word query also returns entries that match only some of its words, so
 `"empty state"` can find `Empty`. These rank below entries that match the whole
 query, and entries matching more words come first.
 
-`--offline` uses cached snapshots. An empty `results` array means no entries
-matched. Use `--compact` for a short text list or `--format json` for scripts.
+Use the `--all` command above to browse the token inventory without a query.
+When a compact search has no matches, Wax prints `results=0` followed by an
+`inventory` line with component and token counts and the token categories
+present in the selected snapshots.
+
+`--offline` uses cached snapshots. Use `--format json` for scripts. An empty
+JSON `results` array means no entries matched.
 
 [CLI options](../reference/cli.md#wax-search) · [Agent lookup workflow](../skills/wax-search.md)

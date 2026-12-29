@@ -7,7 +7,7 @@ use wax_contract::{
     LanguageId, REGISTRY_LOOKUP_SCHEMA_VERSION, RegistryComponent, RegistryDetailResponse,
     RegistryDetails, RegistryEntryKind, RegistryLookupError, RegistryLookupErrorCode,
     RegistryMetadata, RegistryParameterTypeKind, RegistrySearchFilters, RegistrySearchResponse,
-    RegistrySearchResult, RegistryToken,
+    RegistrySearchResult, RegistryToken, TokenCategory,
 };
 
 use crate::registry_cache::RegistrySnapshot;
@@ -162,7 +162,7 @@ pub fn registry_inventory(snapshots: &[RegistrySnapshot]) -> RegistryInventory {
 
 /// Lists entries from the supplied snapshots in id order, optionally restricted by kind.
 ///
-/// A category restricts the listing to tokens with that exact registry category name.
+/// A category restricts the listing to tokens in that registry category.
 /// An omitted limit returns every matching entry.
 ///
 /// # Errors
@@ -171,7 +171,7 @@ pub fn registry_inventory(snapshots: &[RegistrySnapshot]) -> RegistryInventory {
 pub fn list_registry_entries(
     snapshots: &[RegistrySnapshot],
     kind: Option<RegistryEntryKind>,
-    category: Option<&str>,
+    category: Option<TokenCategory>,
     limit: Option<u32>,
 ) -> Result<Vec<RegistrySearchResult>, RegistryLookupError> {
     validate_result_limit(limit)?;
@@ -192,9 +192,7 @@ pub fn list_registry_entries(
                     .document
                     .tokens
                     .iter()
-                    .filter(|entry| {
-                        category.is_none_or(|category| token_category_name(entry) == category)
-                    })
+                    .filter(|entry| category.is_none_or(|category| entry.category == category))
                     .map(|entry| token_result(snapshot, entry)),
             );
         }
@@ -615,8 +613,6 @@ fn parameter_type_kind_name(kind: RegistryParameterTypeKind) -> &'static str {
 }
 
 fn token_category_name(token: &RegistryToken) -> &'static str {
-    use wax_contract::TokenCategory;
-
     match token.category {
         TokenCategory::Color => "color",
         TokenCategory::Spacing => "spacing",
