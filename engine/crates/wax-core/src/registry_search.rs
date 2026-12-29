@@ -149,29 +149,80 @@ pub fn lookup_registry_entry(
     kind: RegistryEntryKind,
     id: &str,
 ) -> Result<RegistryDetailResponse, RegistryLookupError> {
-    let mut matches = snapshots
-        .iter()
-        .flat_map(|snapshot| exact_matches(snapshot, kind, id))
-        .collect::<Vec<_>>();
-    matches.sort_by(|left, right| snapshot_key(left.0).cmp(&snapshot_key(right.0)));
+    select_registry_entry(snapshots.iter(), kind, id)?.to_detail()
+}
 
-    match matches.as_slice() {
-        [] => Err(RegistryLookupError::new(
+/// An exact entry and the snapshot it was selected from.
+#[derive(Debug)]
+pub struct RegistryEntryMatch<'a> {
+    snapshot: &'a RegistrySnapshot,
+    entry: EntryRef<'a>,
+}
+
+impl<'a> RegistryEntryMatch<'a> {
+    /// Returns the snapshot containing this entry.
+    pub fn snapshot(&self) -> &'a RegistrySnapshot {
+        self.snapshot
+    }
+
+    /// Returns the typed component, if this match is a component.
+    pub fn component(&self) -> Option<&'a RegistryComponent> {
+        match self.entry {
+            EntryRef::Component(component) => Some(component),
+            EntryRef::Token(_) => None,
+        }
+    }
+
+    /// Serializes the complete entry, including extensions, for a detail response.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegistryLookupErrorCode::InvalidRegistry`] if serialization fails.
+    pub fn to_detail(&self) -> Result<RegistryDetailResponse, RegistryLookupError> {
+        let (kind, entry) = match self.entry {
+            EntryRef::Component(component) => {
+                (RegistryEntryKind::Component, serialize_entry(component)?)
+            }
+            EntryRef::Token(token) => (RegistryEntryKind::Token, serialize_entry(token)?),
+        };
+        Ok(RegistryDetailResponse {
+            schema_version: REGISTRY_LOOKUP_SCHEMA_VERSION,
+            snapshot: self.snapshot.reference.clone(),
+            kind,
+            entry,
+            extra: Map::new(),
+        })
+    }
+}
+
+/// Selects one exact entry from borrowed snapshots without performing I/O.
+///
+/// # Errors
+///
+/// Returns [`RegistryLookupErrorCode::EntryNotFound`] when there is no exact
+/// match, or [`RegistryLookupErrorCode::AmbiguousEntry`] when there are multiple.
+pub fn select_registry_entry<'a>(
+    snapshots: impl IntoIterator<Item = &'a RegistrySnapshot>,
+    kind: RegistryEntryKind,
+    id: &str,
+) -> Result<RegistryEntryMatch<'a>, RegistryLookupError> {
+    let mut matches = snapshots
+        .into_iter()
+        .flat_map(|snapshot| exact_matches(snapshot, kind, id));
+
+    let entry = matches.next().ok_or_else(|| {
+        RegistryLookupError::new(
             RegistryLookupErrorCode::EntryNotFound,
             format!("no {kind:?} registry entry has exact id `{id}`"),
-        )),
-        [(snapshot, entry)] => Ok(RegistryDetailResponse {
-            schema_version: REGISTRY_LOOKUP_SCHEMA_VERSION,
-            snapshot: snapshot.reference.clone(),
-            kind,
-            entry: entry_to_value(entry)?,
-            extra: Map::new(),
-        }),
-        _ => Err(RegistryLookupError::new(
+        )
+    })?;
+    if matches.next().is_some() {
+        return Err(RegistryLookupError::new(
             RegistryLookupErrorCode::AmbiguousEntry,
             format!("multiple {kind:?} registry entries have exact id `{id}`"),
-        )),
+        ));
     }
+    Ok(entry)
 }
 
 #[derive(Debug)]
@@ -201,30 +252,22 @@ fn exact_matches<'a>(
     snapshot: &'a RegistrySnapshot,
     kind: RegistryEntryKind,
     id: &str,
-) -> Vec<(&'a RegistrySnapshot, EntryRef<'a>)> {
-    match kind {
-        RegistryEntryKind::Component => snapshot
-            .document
-            .components
-            .iter()
-            .filter(|entry| entry.id == id)
-            .map(|entry| (snapshot, EntryRef::Component(entry)))
-            .collect(),
-        RegistryEntryKind::Token => snapshot
-            .document
-            .tokens
-            .iter()
-            .filter(|entry| entry.id == id)
-            .map(|entry| (snapshot, EntryRef::Token(entry)))
-            .collect(),
-    }
-}
-
-fn entry_to_value(entry: &EntryRef<'_>) -> Result<Value, RegistryLookupError> {
-    match entry {
-        EntryRef::Component(component) => serialize_entry(component),
-        EntryRef::Token(token) => serialize_entry(token),
-    }
+) -> impl Iterator<Item = RegistryEntryMatch<'a>> {
+    let (components, tokens): (&[_], &[_]) = match kind {
+        RegistryEntryKind::Component => (&snapshot.document.components, &[]),
+        RegistryEntryKind::Token => (&[], &snapshot.document.tokens),
+    };
+    components
+        .iter()
+        .filter(move |entry| entry.id == id)
+        .map(EntryRef::Component)
+        .chain(
+            tokens
+                .iter()
+                .filter(move |entry| entry.id == id)
+                .map(EntryRef::Token),
+        )
+        .map(move |entry| RegistryEntryMatch { snapshot, entry })
 }
 
 fn serialize_entry(entry: &impl Serialize) -> Result<Value, RegistryLookupError> {

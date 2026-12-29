@@ -386,7 +386,16 @@ fn detail_compact_lists_same_file_siblings_and_hides_complete_status() {
     let repo = root.path.join("repo");
     fs::create_dir_all(&wax_home).unwrap();
     fs::create_dir_all(&repo).unwrap();
-    let registry = root.path.join("registry.json");
+    let registry = repo.join("registry.json");
+    let siblings = (1..=11)
+        .rev()
+        .map(|n| {
+            format!(
+                r#"{{"id":"ds.card-z{n:02}","symbol":"CardZ{n:02}","package":"@/ui/card",
+                     "details":{{"status":"complete","source_evidence":{{"path":"ui/card.tsx"}}}}}},"#
+            )
+        })
+        .collect::<String>();
     let evidence = |path: &str| format!(r#""source_evidence": {{ "path": "{path}" }}"#);
     let body = format!(
         r#"{{
@@ -396,6 +405,7 @@ fn detail_compact_lists_same_file_siblings_and_hides_complete_status() {
     {{ "id": "ds.card", "symbol": "Card", "package": "@/ui/card",
        "details": {{ "status": "complete", {card},
          "signature": {{ "parameters": [{{ "name": "size", "type_text": "\"sm\" | \"md\"", "required": false }}] }} }} }},
+    {siblings}
     {{ "id": "ds.card-title", "symbol": "CardTitle", "package": "@/ui/card",
        "details": {{ "status": "complete", {card},
          "deprecation": {{ "message": "Use CardHeading", "replaced_by": "ds.card-heading" }},
@@ -413,17 +423,68 @@ fn detail_compact_lists_same_file_siblings_and_hides_complete_status() {
         grid = evidence("ui/card-grid.tsx"),
     );
     write_registry(&registry, &body);
-    remember_local_registry(&wax_home, "acme", &registry);
+    write_registry(
+        &repo.join("other.json"),
+        r#"{"schema_version":1,"language":"compose","components":[
+          {"id":"ds.card-foreign","symbol":"CardForeign","package":"@/ui/card",
+           "details":{"status":"complete","source_evidence":{"path":"ui/card.tsx"}}}
+        ],"tokens":[]}"#,
+    );
+    write_registry(
+        &repo.join(".wax/wax.config.json"),
+        r#"{"schema_version":2,"languages":{
+          "react":{"roots":["src"],"registry":{"source":"registry.json"}},
+          "compose":{"roots":["src"],"registry":{"source":"other.json"}}
+        }}"#,
+    );
+
+    let digest = sha256_hex(body.as_bytes());
+    let other_digest = sha256_hex(&fs::read(repo.join("other.json")).unwrap());
+    write_registry(
+        &repo.join(".wax/wax.lock.json"),
+        &format!(
+            r#"{{"schema_version":2,"engine_api_version":1,"wax_version":"0.1.0",
+              "registries":{{
+                "react":{{"source":"registry.json","sha256":"{digest}"}},
+                "compose":{{"source":"other.json","sha256":"{other_digest}"}}
+              }},"languages":{{}}}}"#
+        ),
+    );
+
+    let mut expected_body = concat!(
+        "package: @/ui/card\n",
+        "param size?: \"sm\" | \"md\"\n",
+        "sibling ds.card-footer CardFooter [partial]\n",
+        "sibling ds.card-title CardTitle: props: ComponentProps<\"div\"> (from react) [deprecated: Use CardHeading; replaced by ds.card-heading]\n",
+    )
+    .to_owned();
+    for n in 1..=10 {
+        use std::fmt::Write;
+        writeln!(expected_body, "sibling ds.card-z{n:02} CardZ{n:02}").unwrap();
+    }
+    expected_body.push_str("sibling +1 more (search to list them)\n");
+
+    let output = run_wax(&wax_home, &repo, &["component", "ds.card", "--compact"]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("component\tds.card\tCard\n{expected_body}")
+    );
 
     let output = run_wax(
         &wax_home,
         &repo,
         &[
-            "component",
+            "search",
             "ds.card",
-            "--design-system",
-            "acme",
             "--compact",
+            "--details",
+            "--limit",
+            "1",
         ],
     );
     assert!(
@@ -433,12 +494,8 @@ fn detail_compact_lists_same_file_siblings_and_hides_complete_status() {
     );
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        concat!(
-            "component\tds.card\tCard\n",
-            "package: @/ui/card\n",
-            "param size?: \"sm\" | \"md\"\n",
-            "sibling ds.card-footer CardFooter [partial]\n",
-            "sibling ds.card-title CardTitle: props: ComponentProps<\"div\"> (from react) [deprecated: Use CardHeading; replaced by ds.card-heading]\n",
+        format!(
+            "results=1\nsnapshot\tlanguage=react\tdigest={digest}\ncomponent\tds.card\tCard\ndetail\tds.card\n{expected_body}"
         )
     );
 }
@@ -894,6 +951,31 @@ fn detail_reports_absence_and_ambiguity_as_typed_json_errors() {
         serde_json::from_str(String::from_utf8(ambiguous.stdout).unwrap().trim()).unwrap();
     assert!(error_validator().is_valid(&ambiguous_value));
     assert_eq!(ambiguous_value["code"], "ambiguous_entry");
+
+    let compact = run_wax(&wax_home, &repo, &["component", "shared", "--compact"]);
+    assert!(!compact.status.success());
+    assert!(
+        String::from_utf8_lossy(&compact.stderr)
+            .contains("multiple Component registry entries have exact id `shared`")
+    );
+
+    let pinned = run_wax(
+        &wax_home,
+        &repo,
+        &["search", "Two", "--compact", "--details", "--limit", "1"],
+    );
+    assert!(
+        pinned.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&pinned.stderr)
+    );
+    let digest = sha256_hex(&second_bytes);
+    assert_eq!(
+        String::from_utf8(pinned.stdout).unwrap(),
+        format!(
+            "results=1\nsnapshot\tlanguage=compose\tdigest={digest}\ncomponent\tshared\tTwo\ndetail\tshared\n"
+        )
+    );
 }
 
 #[test]
@@ -1782,10 +1864,13 @@ fn one_shot_registry() -> &'static str {
     { "id": "ds.card-title", "symbol": "CardTitle", "package": "@/ui/card",
       "details": { "status": "complete", "source_evidence": { "path": "ui/card.tsx" },
         "signature": { "parameters": [{ "name": "props", "type_text": "ComponentProps<\"div\">", "package": "react" }] } } },
-    { "id": "ds.switch", "symbol": "Switch", "package": "@/ui/switch",
-      "details": { "status": "complete", "source_evidence": { "path": "ui/switch.tsx" } } }
+    { "id": "ds.switch", "symbol": "Switch", "package": "@/ui/card",
+      "details": { "status": "complete" } }
   ],
-  "tokens": []
+  "tokens": [
+    { "id": "color.primary", "key": "color.primary", "package": "@/ui/card", "category": "color",
+      "details": { "status": "complete", "source_evidence": { "path": "ui/card.tsx" } } }
+  ]
 }"##
 }
 
@@ -1841,6 +1926,9 @@ fn search_details_prints_top_result_detail_with_siblings() {
         &[
             "search",
             "card",
+            "unrelated-query-with-no-match",
+            "color.primary",
+            "switch",
             "--design-system",
             "acme",
             "--compact",
@@ -1858,6 +1946,7 @@ fn search_details_prints_top_result_detail_with_siblings() {
         String::from_utf8(output.stdout).unwrap(),
         format!(
             concat!(
+                "query=card\n",
                 "results=1\n",
                 "snapshot\tlanguage=react\tdigest={digest}\n",
                 "component\tds.card\tCard\n",
@@ -1865,6 +1954,21 @@ fn search_details_prints_top_result_detail_with_siblings() {
                 "package: @/ui/card\n",
                 "param size?: \"sm\" | \"md\"\n",
                 "sibling ds.card-title CardTitle: props: ComponentProps<\"div\"> (from react)\n",
+                "query=unrelated-query-with-no-match\n",
+                "results=0\n",
+                "query=color.primary\n",
+                "results=1\n",
+                "snapshot\tlanguage=react\tdigest={digest}\n",
+                "token\tcolor.primary\tcolor.primary\n",
+                "detail\tcolor.primary\n",
+                "package: @/ui/card\n",
+                "category: color\n",
+                "query=switch\n",
+                "results=1\n",
+                "snapshot\tlanguage=react\tdigest={digest}\n",
+                "component\tds.switch\tSwitch\n",
+                "detail\tds.switch\n",
+                "package: @/ui/card\n",
             ),
             digest = digest
         )
