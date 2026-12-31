@@ -1,0 +1,29 @@
+{
+  "id": "sign-in",
+  "title": "Sign-in form",
+  "file": "src/screens/SignIn.tsx",
+  "prompt": "Create `src/screens/SignIn.tsx` exporting a `SignIn` React component, and render it from `src/App.tsx`.\n\nThe screen is a centered card containing:\n- a heading \"Sign in\"\n- a labelled email field and a labelled password field\n- a \"Remember me\" checkbox\n- a primary \"Sign in\" button and a secondary \"Forgot password?\" button\n- an error alert that shows the `error` prop when it is set\n\n`SignIn` takes `{ error?: string; onSubmit: (values: { email: string; password: string; remember: boolean }) => void }`.",
+  "checklist": {
+    "shadcn": [
+      { "label": "Card", "anyOf": ["Card"] },
+      { "label": "Text input", "anyOf": ["Input"] },
+      { "label": "Checkbox", "anyOf": ["Checkbox"] },
+      { "label": "Button", "anyOf": ["Button"] },
+      { "label": "Alert", "anyOf": ["Alert"] }
+    ],
+    "radix-themes": [
+      { "label": "Card", "anyOf": ["Card"] },
+      { "label": "Text input", "anyOf": ["TextField.Root"] },
+      { "label": "Checkbox", "anyOf": ["Checkbox"] },
+      { "label": "Button", "anyOf": ["Button"] },
+      { "label": "Alert", "anyOf": ["Callout.Root"] }
+    ],
+    "neobrutalism": [
+      { "label": "Card", "anyOf": ["Card"] },
+      { "label": "Text input", "anyOf": ["Input"] },
+      { "label": "Checkbox", "anyOf": ["Checkbox"] },
+      { "label": "Button", "anyOf": ["Button"] },
+      { "label": "Alert", "anyOf": ["Alert"] }
+    ]
+  }
+}

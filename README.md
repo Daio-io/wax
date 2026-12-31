@@ -163,6 +163,19 @@ wax search Button --design-system public:shadcn@1 --language react \
 This returns `ds.button`. The exact entry lists `@/components/ui/button` as
 its import path. [Fetch the exact public entry](website/docs/guides/search.md#try-a-public-registry).
 
+## Agent benchmark: Wax vs. reading the code
+
+How much does Wax save a coding agent that builds UI with a design system? The
+[agent lookup benchmark](website/docs/benchmarks.md) gives an agent the same
+small UI tasks twice: once reading the design system's code, and once looking
+components up with Wax.
+
+<!-- agent-lookup-benchmark:start -->
+No benchmark results are published yet. See
+[how the benchmark works](website/docs/benchmarks.md) and run it with the
+[benchmark skill](benchmarks/agent-lookup/SKILL.md).
+<!-- agent-lookup-benchmark:end -->
+
 ## Usage guides
 
 - [Search components and tokens](website/docs/guides/search.md) and fetch exact entry details.

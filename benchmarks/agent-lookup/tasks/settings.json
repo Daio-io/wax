@@ -1,0 +1,26 @@
+{
+  "id": "settings",
+  "title": "Settings panel",
+  "file": "src/screens/Settings.tsx",
+  "prompt": "Create `src/screens/Settings.tsx` exporting a `Settings` React component, and render it from `src/App.tsx`.\n\nThe screen is a \"Notification settings\" card containing:\n- a switch labelled \"Email notifications\"\n- a switch labelled \"Push notifications\"\n- a select labelled \"Digest frequency\" with the options Daily, Weekly, and Never\n- \"Cancel\" and \"Save changes\" buttons aligned to the end of the card\n\nUse the design system's spacing and color tokens instead of hard-coded values. `Settings` keeps its own state and takes `{ onSave: (values: { email: boolean; push: boolean; digest: \"daily\" | \"weekly\" | \"never\" }) => void }`.",
+  "checklist": {
+    "shadcn": [
+      { "label": "Card", "anyOf": ["Card"] },
+      { "label": "Switch", "anyOf": ["Switch"] },
+      { "label": "Select", "anyOf": ["Select", "NativeSelect"] },
+      { "label": "Button", "anyOf": ["Button"] }
+    ],
+    "radix-themes": [
+      { "label": "Card", "anyOf": ["Card"] },
+      { "label": "Switch", "anyOf": ["Switch"] },
+      { "label": "Select", "anyOf": ["Select.Root"] },
+      { "label": "Button", "anyOf": ["Button"] }
+    ],
+    "neobrutalism": [
+      { "label": "Card", "anyOf": ["Card"] },
+      { "label": "Switch", "anyOf": ["Switch"] },
+      { "label": "Select", "anyOf": ["Select", "NativeSelect"] },
+      { "label": "Button", "anyOf": ["Button"] }
+    ]
+  }
+}
